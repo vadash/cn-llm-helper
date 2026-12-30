@@ -1,0 +1,21 @@
+{
+  "name": "cn-llm-helper",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "omp": { "extensions": ["./src/index.ts"] },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test:focused": "bun test ./test/retry.test.ts ./test/extension.test.ts",
+    "test:host": "bun test ./test/install.test.ts ./test/host.test.ts ./test/worker.test.ts",
+    "test:pty": "bun test ./test/pty.test.ts",
+    "test": "bun run test:focused && bun run test:host && bun run test:pty"
+  },
+  "devDependencies": {
+    "@oh-my-pi/pi-ai": "19.8.9",
+    "@oh-my-pi/pi-coding-agent": "19.8.9",
+    "@types/bun": "^1.5.0",
+    "kitty-vt-wasm": "^0.2.0",
+    "typescript": "^7.1.2"
+  }
+}

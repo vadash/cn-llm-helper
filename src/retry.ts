@@ -1,0 +1,408 @@
+import type { AssistantMessage, AssistantMessageEvent, Context, Model, ProviderRetry, StreamOptions } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import type { ProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
+import {
+	streamAnthropic, streamAntigravityCli, streamAppleFoundationModels, streamAzureOpenAIResponses,
+	streamBedrock, streamCursor, streamDevin, streamGoogle, streamGoogleInteractions, streamGoogleVertex,
+	streamKiro, streamOllama, streamOpenAICodexResponses, streamOpenAICompletions, streamOpenAIResponses,
+} from "@oh-my-pi/pi-ai/providers/register-builtins";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { PAYLOAD_ROUTE, publishState, type RequestRoute } from "./state";
+
+const FIRST_OUTPUT_MS = 180_000;
+const WINDOWS = { main: 600_000, sub: 300_000 };
+const DELAYS = [10_000, 20_000, 30_000, 60_000, 120_000];
+
+export interface RetryRuntime {
+	now(): number;
+	random(): number;
+	setTimeout(callback: () => void, delayMs: number): ReturnType<typeof setTimeout>;
+	clearTimeout(timer: ReturnType<typeof setTimeout>): void;
+}
+
+const runtime: RetryRuntime = {
+	now: () => Date.now(),
+	random: () => Math.random(),
+	setTimeout: (callback, delay) => setTimeout(callback, delay),
+	clearTimeout: timer => clearTimeout(timer),
+};
+
+type Log = Pick<ExtensionAPI["logger"], "debug" | "warn" | "error">;
+type Terminal = Extract<AssistantMessageEvent, { type: "done" | "error" }>;
+
+export function hasRetryTag(model: Pick<Model, "name">): boolean {
+	return /\[retry\]/i.test(model.name);
+}
+
+export function nativeStream(model: Model, context: Context, options: StreamOptions): AssistantMessageEventStream {
+	switch (model.api) {
+		case "openai-responses": return streamOpenAIResponses(model as Model<"openai-responses">, context, options);
+		case "openai-completions": return streamOpenAICompletions(model as Model<"openai-completions">, context, options);
+		case "openrouter": return process.env.PI_OPENROUTER_RESPONSES !== "0"
+			? streamOpenAIResponses(model as Model<"openai-responses">, context, options)
+			: streamOpenAICompletions(model as Model<"openai-completions">, context, options);
+		case "anthropic-messages": return streamAnthropic(model as Model<"anthropic-messages">, context, {
+			...options, isOAuth: "isOAuth" in options && typeof options.isOAuth === "boolean" ? options.isOAuth : model.isOAuth,
+		});
+		case "google-generative-ai": return streamGoogle(model as Model<"google-generative-ai">, context, options);
+		case "google-interactions": return streamGoogleInteractions(model as Model<"google-interactions">, context, options);
+		case "google-vertex": return streamGoogleVertex(model as Model<"google-vertex">, context, options);
+		case "azure-openai-responses": return streamAzureOpenAIResponses(model as Model<"azure-openai-responses">, context, options);
+		case "openai-codex-responses": return streamOpenAICodexResponses(model as Model<"openai-codex-responses">, context, options);
+		case "ollama-chat": return streamOllama(model as Model<"ollama-chat">, context, options);
+		case "bedrock-converse-stream": return streamBedrock(model as Model<"bedrock-converse-stream">, context, options);
+		case "kiro-api": return streamKiro(model as Model<"kiro-api">, context, options);
+		case "cursor-agent": return streamCursor(model as Model<"cursor-agent">, context, options);
+		case "devin-agent": return streamDevin(model as Model<"devin-agent">, context, options);
+		case "antigravity-acp": return streamAntigravityCli(model as Model<"antigravity-acp">, context, options);
+		case "apple-foundation-models": return streamAppleFoundationModels(model as Model<"apple-foundation-models">, context, options);
+		default: throw new Error(`cn-llm-helper: no native adapter for ${model.api}`);
+	}
+}
+
+function sanitizedReason(message?: string): string | undefined {
+	if (!message) return undefined;
+	// Provider diagnostics can quote the prompt, so logs use categories while the native result retains the diagnostic.
+	if (/^Retry (?:requesting|recovered|cancelled)$/.test(message)) return message;
+	if (/^Retry exhausted:/.test(message)) return "Retry exhausted";
+	if (/empty/i.test(message)) return "Empty upstream completion";
+	if (/timeout|timed out|no meaningful output/i.test(message)) return "Upstream output timeout";
+	if (/connection|network|socket|reset/i.test(message)) return "Upstream connection failure";
+	if (/abort|cancel/i.test(message)) return "Request cancelled";
+	return "Upstream request failed";
+}
+
+function message(model: Model, reason: string, partial?: AssistantMessage, aborted = false): AssistantMessage {
+	return {
+		role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id,
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		timestamp: Date.now(), ...partial, stopReason: aborted ? "aborted" : "error", errorMessage: reason,
+	};
+}
+
+function internalFailure(result: AssistantMessage): AssistantMessage {
+	result.errorInternal = true;
+	result.errorId = undefined;
+	result.errorStatus = undefined;
+	result.errorClassificationMessage = "Local extension failure";
+	return result;
+}
+
+function meaningful(event: AssistantMessageEvent): boolean {
+	switch (event.type) {
+		case "text_delta": case "thinking_delta": case "toolcall_delta": return event.delta.length > 0;
+		case "text_end": case "thinking_end": return event.content.length > 0;
+		case "image_end": return true;
+		default: return false;
+	}
+}
+
+function serverWait(headers: Headers | undefined, now: number): number {
+	if (!headers) return 0;
+	let wait = 0;
+	const ms = headers.get("retry-after-ms")?.trim();
+	if (ms && /^\d+(?:\.\d+)?$/.test(ms)) wait = Number(ms);
+	const seconds = headers.get("retry-after")?.trim();
+	if (seconds) {
+		const delay = /^\d+(?:\.\d+)?$/.test(seconds) ? Number(seconds) * 1000
+			: /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)/i.test(seconds) ? Date.parse(seconds) - now : 0;
+		if (Number.isFinite(delay)) wait = Math.max(wait, delay);
+	}
+	return Number.isFinite(wait) ? Math.max(0, wait) : 0;
+}
+
+async function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+	if (signal.aborted) throw signal.reason;
+	const gate = Promise.withResolvers<T>();
+	const abort = () => gate.reject(signal.reason);
+	signal.addEventListener("abort", abort, { once: true });
+	try { return await Promise.race([promise, gate.promise]); }
+	finally { signal.removeEventListener("abort", abort); }
+}
+
+export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNullable<ProviderHooks["stream"]> {
+	return (model, context, options = {}) => {
+		const side = options.parentSessionId !== undefined || options.forkEffortControls === true
+			|| options.anthropicCompaction !== undefined || options.codexCompaction !== undefined;
+		const tagged = hasRetryTag(model);
+		if (model.api !== "openai-responses") {
+			if (tagged) log.warn("cn-llm-helper: [Retry] requires openai-responses", { api: model.api });
+			return nativeStream(model, context, {
+				...options,
+				onPayload: async (...args) => {
+					const replacement = await options.onPayload?.(...args);
+					const value = replacement === undefined ? args[0] : replacement;
+					if (value && typeof value === "object") {
+						const body = value as Record<string, unknown>;
+						const route = body[PAYLOAD_ROUTE] as RequestRoute | undefined;
+						delete body[PAYLOAD_ROUTE];
+						if (route && !side) publishState({ route, enabled: false, phase: "enabled" });
+					}
+					return value;
+				},
+			});
+		}
+		const outer = new AssistantMessageEventStream();
+		const stop = new AbortController();
+		const iterate = outer[Symbol.asyncIterator].bind(outer);
+		outer[Symbol.asyncIterator] = async function* () {
+			try { yield* { [Symbol.asyncIterator]: iterate }; }
+			finally {
+				if (!outer.done) {
+					stop.abort(new Error("Response consumer stopped waiting"));
+					await outer.result();
+				}
+			}
+		};
+		const deadlineAbort = new AbortController();
+		const caller = options.signal;
+		const lifetime = AbortSignal.any([stop.signal, deadlineAbort.signal, ...(caller ? [caller] : [])]);
+		const reroute = new Error("cn-llm-helper protected pre-send dispatch");
+		const watchdog = new Error("Upstream produced no meaningful output within 180000ms");
+		const expired = new Error("Retry recovery deadline reached");
+		let route: RequestRoute | undefined;
+		let protectedRequest = false;
+		let preparedPayload: unknown;
+		let usePreparedPayload = false;
+		let localFailed = false;
+		let localError: unknown;
+		let deadline: number | undefined;
+		let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+		let firstOutputTimer: ReturnType<typeof setTimeout> | undefined;
+		let failures = 0;
+		let attempts = 0;
+		let committed = false;
+		let partial: AssistantMessage | undefined;
+		let lastFailure: AssistantMessage | undefined;
+		let headers: Headers | undefined;
+		let upstreamStarted = false;
+		let attemptAbort: AbortController | undefined;
+		let nativeRetry: ProviderRetry | undefined;
+
+		const normal = () => {
+			if (route && !side) publishState({ route, enabled: protectedRequest, phase: "enabled" });
+		};
+		const diagnostic = (level: keyof Log, action: string, failure?: AssistantMessage, extra: Record<string, unknown> = {}) => {
+			log[level](`cn-llm-helper: ${action}`, {
+				sessionId: route?.sessionId, agentId: route?.agentId, requestId: options.sessionId,
+				attempt: attempts, status: failure?.errorStatus, reason: sanitizedReason(failure?.errorMessage),
+				deadline, ...extra,
+			});
+		};
+		const report = (reason: string, delayMs: number, failure = lastFailure) => {
+			try { options.onProviderRetry?.({ at: time.now(), attempt: Math.max(1, attempts),
+				status: failure?.errorStatus, reason: sanitizedReason(reason), delayMs }, model); } catch {}
+		};
+		const clearFirstOutput = () => {
+			if (firstOutputTimer !== undefined) time.clearTimeout(firstOutputTimer);
+			firstOutputTimer = undefined;
+		};
+		const armFirstOutput = () => {
+			clearFirstOutput();
+			if (!committed) firstOutputTimer = time.setTimeout(() => attemptAbort?.abort(watchdog), FIRST_OUTPUT_MS);
+		};
+		const startEpisode = () => {
+			if (deadline !== undefined || !route || committed) return;
+			deadline = time.now() + WINDOWS[route.kind];
+			deadlineTimer = time.setTimeout(() => deadlineAbort.abort(expired), deadline - time.now());
+		};
+		const sleep = async (delay: number, signal: AbortSignal) => {
+			const gate = Promise.withResolvers<void>();
+			const timer = time.setTimeout(gate.resolve, delay);
+			try { await abortable(gate.promise, signal); }
+			finally { time.clearTimeout(timer); }
+		};
+		const wait = async (failure: AssistantMessage, signal: AbortSignal) => {
+			lastFailure = failure;
+			startEpisode();
+			clearFirstOutput();
+			const baseDelay = DELAYS[Math.min(failures++, DELAYS.length - 1)]!;
+			const local = baseDelay + (time.random() * 2 - 1) * (baseDelay * 0.2);
+			const delay = Math.max(local, serverWait(headers, time.now()));
+			const nextRetryAt = time.now() + delay;
+			publishState({ route: route!, enabled: true, phase: "waiting", attempt: failures, nextRetryAt, deadline });
+			diagnostic("warn", "waiting", failure, { nextRetryAt });
+			report(failure.errorMessage ?? "Upstream failure", delay, failure);
+			await sleep(Math.min(delay, Math.max(0, deadline! - time.now())), signal);
+			if (time.now() >= deadline!) { deadlineAbort.abort(expired); throw expired; }
+			publishState({ route: route!, enabled: true, phase: "requesting", attempt: failures, deadline });
+			diagnostic("debug", "requesting", failure);
+			report("Retry requesting", 0, failure);
+		};
+		const payload: NonNullable<StreamOptions["onPayload"]> = async (value, requestModel, signal) => {
+			let replacement: unknown;
+			if (usePreparedPayload) { usePreparedPayload = false; replacement = preparedPayload; }
+			else {
+				try {
+					replacement = await options.onPayload?.(value, requestModel, signal);
+					if (replacement === undefined) replacement = value;
+				}
+				catch (error) { localFailed = true; localError = error; throw error; }
+			}
+			if (signal?.aborted || lifetime.aborted) throw signal?.reason ?? lifetime.reason;
+			if (replacement && typeof replacement === "object") {
+				const body = replacement as Record<string, unknown>;
+				const marker = body[PAYLOAD_ROUTE] as RequestRoute | undefined;
+				delete body[PAYLOAD_ROUTE];
+				if (marker) route = marker;
+			}
+			if (!protectedRequest && tagged && !side && route) {
+				protectedRequest = true;
+				preparedPayload = replacement;
+				usePreparedPayload = true;
+				normal();
+				// register-builtins copies options before the payload callback. Re-dispatch before fetch so unknown routes retain native HTTP budgets.
+				throw reroute;
+			}
+			if (!protectedRequest) normal();
+			return replacement;
+		};
+		const base: StreamOptions = {
+			...options, onPayload: payload,
+			onProviderRetry: (retry, selected) => {
+				if (!localFailed) options.onProviderRetry?.(retry, selected);
+			},
+			providerRetryWait: async (delay, signal) => {
+				if (localFailed) throw localError;
+				if (options.providerRetryWait) await options.providerRetryWait(delay, signal);
+				else await sleep(delay, signal ?? lifetime);
+			},
+		};
+		const protectedOptions = (signal: AbortSignal): StreamOptions => ({
+			...base, signal, maxHttpAttempts: 1,
+			fetch: (async (input, init) => {
+				armFirstOutput();
+				upstreamStarted = true;
+				headers = undefined;
+				try {
+					const response = await (options.fetch ?? fetch)(input, init);
+					headers = response.headers;
+					if (!response.ok) {
+						lastFailure = message(model, `HTTP ${response.status} ${response.statusText || "upstream request failed"}`);
+						lastFailure.errorStatus = response.status;
+						startEpisode();
+					}
+					return response;
+				} catch (error) {
+					if (!signal.aborted) {
+						lastFailure = message(model, error instanceof Error ? error.message : String(error));
+						lastFailure.errorId = AIError.classify(error) || undefined;
+						startEpisode();
+					}
+					throw error;
+				}
+			}) as NonNullable<StreamOptions["fetch"]>,
+			onResponse: async (...args) => {
+				try { await options.onResponse?.(...args); }
+				catch (error) { localFailed = true; localError = error; throw error; }
+			},
+			onProviderRetry: retry => {
+				if (localFailed) return;
+				nativeRetry = retry;
+				startEpisode();
+			},
+			providerRetryWait: async (_delay, nativeSignal) => {
+				if (localFailed) throw localError;
+				const failure = message(model, nativeRetry?.reason ?? "Empty upstream completion");
+				failure.errorStatus = nativeRetry?.status;
+				if (nativeRetry?.reason === "empty completion") failure.errorId = AIError.create(AIError.Flag.EmptyResponse);
+				await wait(failure, nativeSignal ? AbortSignal.any([signal, nativeSignal]) : signal);
+				attempts++;
+				armFirstOutput();
+			},
+		});
+		const consume = async (source: AssistantMessageEventStream, signal: AbortSignal): Promise<Terminal | undefined> => {
+			let active = true;
+			const read = async () => {
+				for await (const event of source) {
+					if (!active) return;
+					if (event.type === "done" || event.type === "error") return event;
+					partial = event.partial;
+					if (meaningful(event)) { committed = true; clearFirstOutput(); }
+					outer.push(event);
+				}
+				return undefined;
+			};
+			try { return await abortable(read(), signal); }
+			finally { active = false; }
+		};
+		const finish = (result: AssistantMessage) => {
+			outer.push(result.stopReason === "aborted" || result.stopReason === "error"
+				? { type: "error", reason: result.stopReason, error: result }
+				: { type: "done", reason: result.stopReason, message: result });
+			outer.end(result);
+		};
+		void (async () => {
+			try {
+				if (caller?.aborted) throw caller.reason;
+				const discovery = await consume(nativeStream(model, context, { ...base, signal: lifetime }), lifetime);
+				if (!protectedRequest || localFailed) {
+					if (discovery) {
+						const result = discovery.type === "done" ? discovery.message : discovery.error;
+						if (localFailed) internalFailure(result);
+						finish(result);
+					} else throw new Error("Native stream ended without a result");
+					return;
+				}
+				while (true) {
+					attempts++;
+					upstreamStarted = false;
+					attemptAbort = new AbortController();
+					const signal = AbortSignal.any([lifetime, attemptAbort.signal]);
+					armFirstOutput();
+					let terminal: Terminal | undefined;
+					try { terminal = await consume(nativeStream(model, context, protectedOptions(signal)), signal); }
+					catch (error) {
+						if (caller?.aborted || deadlineAbort.signal.aborted) throw error;
+						if (error !== watchdog) throw error;
+						const failure = message(model, watchdog.message, partial ?? lastFailure);
+						failure.errorId = AIError.create(AIError.Flag.Timeout, AIError.Flag.Transient);
+						terminal = { type: "error", reason: "error", error: failure };
+					} finally { clearFirstOutput(); }
+					if (caller?.aborted || deadlineAbort.signal.aborted) throw lifetime.reason;
+					if (!terminal) throw new Error("Native stream ended without a result");
+					const result = terminal.type === "done" ? terminal.message : terminal.error;
+					const empty = terminal.type === "done" && !options.acceptEmptyResponse
+						&& result.stopReason === "stop" && !result.stopDetails
+						&& !result.content.some(block => block.type === "toolCall" || block.type === "image"
+							|| (block.type === "text" && /\S/.test(block.text)));
+					if (localFailed || committed || !upstreamStarted || result.stopReason === "aborted" || (!empty && terminal.type === "done")) {
+						if (localFailed) internalFailure(result);
+						if (failures && terminal.type === "done" && !empty) { diagnostic("debug", "recovered"); report("Retry recovered", 0); }
+						finish(result);
+						return;
+					}
+					const failure = empty ? message(model, "Empty upstream completion", result) : result;
+					if (empty) failure.errorId = AIError.create(AIError.Flag.EmptyResponse);
+					await wait(failure, lifetime);
+				}
+			} catch (error) {
+				if (caller?.aborted || stop.signal.aborted) {
+					const cancellation = caller?.aborted ? caller : stop.signal;
+					const result = message(model, AIError.callerAbortReason(cancellation) ?? "Request was aborted", partial, true);
+					result.errorId = AIError.classify(cancellation.reason) || AIError.create(AIError.Flag.Abort);
+					diagnostic("debug", "cancelled", result); report("Retry cancelled", 0, result); finish(result);
+				} else if (deadlineAbort.signal.aborted && !committed) {
+					const result = { ...(lastFailure ?? message(model, expired.message)), stopReason: "error" as const };
+					result.errorId = AIError.addFlag(result.errorId, AIError.Flag.RetriesExhausted);
+					diagnostic("error", "exhausted", result); report(`Retry exhausted: ${result.errorMessage}`, 0, result); finish(result);
+				} else if (deadlineAbort.signal.aborted && committed) {
+					const result = message(model, "Upstream recovery deadline reached after partial output", partial);
+					result.errorId = AIError.create(AIError.Flag.Timeout, AIError.Flag.Transient);
+					diagnostic("warn", "partial response stopped", result); finish(result);
+				} else {
+					const result = internalFailure(message(model, error instanceof Error ? error.message : String(error), partial));
+					diagnostic("error", "local failure", result); finish(result);
+				}
+			} finally {
+				clearFirstOutput();
+				if (deadlineTimer !== undefined) time.clearTimeout(deadlineTimer);
+				stop.abort();
+				normal();
+			}
+		})();
+		return outer;
+	};
+}

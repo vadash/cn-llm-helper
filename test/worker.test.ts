@@ -1,0 +1,318 @@
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AuthStorage, type Model } from "@oh-my-pi/pi-ai";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import type { ProviderModelConfig } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { authService } from "@oh-my-pi/pi-coding-agent/thread/services/auth";
+import { runtimeThreadService } from "@oh-my-pi/pi-coding-agent/thread/services/runtime";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { createRetryStream } from "../src/retry.ts";
+import { PAYLOAD_ROUTE, type RequestRoute } from "../src/state.ts";
+import { Clock } from "./clock.ts";
+import { startWorkerBridge, type WorkerBridge } from "./worker-bridge.ts";
+import { frame, textEvents } from "./upstream.ts";
+import type { WorkerProbe } from "./worker-fixture.ts";
+import { openSession, type WorkerRequest, type WorkerSession } from "./worker-support.ts";
+
+interface WireRequest {
+	body: Record<string, unknown>;
+	headers: Headers;
+	attempt: number;
+}
+
+let root: string;
+let auth: AuthStorage;
+let registry: ModelRegistry;
+let bridge: WorkerBridge<WorkerProbe> | undefined;
+let bus: EventBus;
+let main: WorkerSession;
+let clock: Clock;
+let sequence = 0;
+let provider: string;
+let nativeProvider: string;
+let wire: Bun.Server<undefined>;
+let serve: (request: WireRequest) => Response | Promise<Response>;
+const payloads: WireRequest[] = [];
+const routes: Array<{ route: RequestRoute; providerSessionId: string | undefined }> = [];
+const controllers: AbortController[] = [];
+const requests: Array<Promise<unknown>> = [];
+const owners: WorkerSession[] = [];
+const definitions = ["main", "child", "nested", "sibling"].map(id => ({ id, name: `${id} [Retry]` }));
+
+function success(text = "worker answer") {
+	return new Response(textEvents(text).map(frame).join(""), { headers: { "content-type": "text/event-stream" } });
+}
+
+function find(id: string, selectedProvider = provider): Model {
+	const model = registry.find(selectedProvider, id);
+	if (!model) throw new Error(`Missing integration model ${selectedProvider}/${id}`);
+	return model;
+}
+
+function installClock() {
+	const stream = createRetryStream({ debug() {}, warn() {}, error() {} }, clock);
+	registry.registerProvider(provider, {
+		stream: (model, context, options) => stream(model, context, {
+			...options,
+			onPayload: async (payload, actualModel, signal) => {
+				const replacement = await options.onPayload?.(payload, actualModel, signal);
+				const body = (replacement ?? payload) as Record<string, unknown>;
+				if (body[PAYLOAD_ROUTE]) routes.push({ route: { ...body[PAYLOAD_ROUTE] as RequestRoute }, providerSessionId: options.sessionId });
+				return body;
+			},
+		}),
+	});
+}
+
+function request(agentId: string, modelId: string, extra: Partial<WorkerRequest> = {}, selectedProvider = provider) {
+	const controller = new AbortController();
+	controllers.push(controller);
+	const result = bridge!.probe.request(agentId, selectedProvider, modelId, {
+		providerSessionId: `transport-${agentId}-${++sequence}`,
+		...extra,
+		signal: extra.signal ? AbortSignal.any([controller.signal, extra.signal]) : controller.signal,
+	});
+	requests.push(result);
+	return result;
+}
+
+beforeAll(async () => {
+	root = mkdtempSync(join(tmpdir(), "cn-helper-worker-"));
+	auth = await AuthStorage.create(join(root, "auth.db"));
+	registry = new ModelRegistry(auth, join(root, "models.yml"), { ignoreLocalModelConfig: true });
+});
+
+beforeEach(async () => {
+	bus = new EventBus();
+	clock = new Clock(new Date(2026, 0, 1, 14, 31, 50).getTime());
+	provider = `cn-worker-${++sequence}`;
+	nativeProvider = `cn-worker-native-${sequence}`;
+	const attempts = new Map<string, number>();
+	serve = () => success();
+	wire = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+		const body = await request.json() as Record<string, unknown>;
+		const id = String(body.model);
+		const attempt = (attempts.get(id) ?? 0) + 1;
+		attempts.set(id, attempt);
+		const seen = { body, headers: request.headers, attempt };
+		payloads.push(seen);
+		return serve(seen);
+	} });
+	const baseUrl = `http://127.0.0.1:${wire.port}/v1`;
+	const modelConfig = (definition: { id: string; name: string }): ProviderModelConfig => ({
+		...definition, reasoning: false, input: ["text"], contextWindow: 8192, maxTokens: 256,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	});
+	registry.registerProvider(provider, {
+		baseUrl, api: "openai-responses", apiKey: "local-worker-test-only",
+		models: [...definitions, { id: "summary", name: "Untagged summary" }].map(modelConfig),
+	});
+	registry.registerProvider(nativeProvider, {
+		baseUrl, api: "openai-responses", apiKey: "local-worker-test-only",
+		models: [modelConfig({ id: "native-summary", name: "Native summary" })],
+	});
+	main = await openSession(registry, bus, root, { kind: "main", id: "Main", name: "main", depth: 0 }, find("main"), true);
+	owners.push(main);
+	bridge = await startWorkerBridge<WorkerProbe>(new URL("./worker-fixture.ts", import.meta.url), [authService, runtimeThreadService]);
+});
+
+afterEach(async () => {
+	for (const controller of controllers.splice(0)) controller.abort();
+	const active = bridge;
+	bridge = undefined;
+	try {
+		await Promise.allSettled(requests.splice(0));
+		await active?.probe.shutdown();
+	} finally {
+		await active?.stop();
+		for (const owner of owners.splice(0)) await owner.close();
+		await wire?.stop(true);
+		registry.unregisterProvider(provider);
+		registry.unregisterProvider(nativeProvider);
+		payloads.length = 0;
+		routes.length = 0;
+		bus.clear();
+	}
+});
+
+afterAll(() => {
+	auth.close();
+	rmSync(root, { recursive: true, force: true });
+});
+
+describe("native worker mirror and plugin lifecycle", () => {
+	it("routes concurrent main, worker and nested requests through the newest hook with actual role-specific windows", async () => {
+		serve = () => Response.json({ error: { message: "local overloaded upstream" } }, {
+			status: 503, headers: { "retry-after": "3600" },
+		});
+		const childId = await bridge!.probe.open(registry, bus, root, "worker-a", 1, provider, "child");
+		const nestedId = await bridge!.probe.open(registry, bus, root, "nested-worker", 2, provider, "nested");
+		const newest = await openSession(registry, bus, root, {
+			kind: "main", id: "OtherMain", name: "main", depth: 0,
+		}, find("main"));
+		owners.push(newest);
+		installClock();
+		const controller = new AbortController();
+		controllers.push(controller);
+		const mainResult = main.request(find("main"), { providerSessionId: "main-rotated-provider-id", signal: controller.signal });
+		requests.push(mainResult);
+		await main.waitStatus(text => text?.includes(" at ") === true);
+		expect(main.status).toBe("Retry 1 at 15:31 · Retry window ends 14:41");
+		const childResult = request("worker-a", "child", { providerSessionId: "fresh-worker-provider-id" });
+		await main.focus(childId, "worker-a");
+		await Promise.race([
+			main.waitStatus(text => text?.includes(" at ") === true),
+			childResult.then(result => { throw new Error(`Worker finished before retry status: ${JSON.stringify(result)}`); }),
+		]);
+		expect(main.status).toBe("Retry 1 at 15:31 · Retry window ends 14:36");
+		const nestedResult = request("nested-worker", "nested");
+		await main.focus(nestedId, "nested-worker");
+		await main.waitStatus(text => text?.includes(" at ") === true);
+		expect(main.status).toBe("Retry 1 at 15:31 · Retry window ends 14:36");
+		expect(routes).toEqual(expect.arrayContaining([
+			{ route: { sessionId: main.manager.getSessionId(), agentId: "Main", kind: "main" }, providerSessionId: "main-rotated-provider-id" },
+			{ route: { sessionId: childId, agentId: "worker-a", kind: "sub" }, providerSessionId: "fresh-worker-provider-id" },
+			{ route: { sessionId: nestedId, agentId: "nested-worker", kind: "sub" }, providerSessionId: expect.any(String) },
+		]));
+		await clock.advance(300_000);
+		for (const result of await Promise.all([childResult, nestedResult])) {
+			expect(result.stopReason).toBe("error");
+			expect(result.errorStatus).toBe(503);
+			expect(result.errorMessage).toContain("local overloaded upstream");
+		}
+		expect(main.status).toBe("Retries enabled · 5 min limit");
+		await main.focus(main.manager.getSessionId());
+		expect(main.status).toContain("Retry 1 at");
+		await clock.advance(300_000);
+		expect((await mainResult).errorStatus).toBe(503);
+		expect(main.status).toBe("Retries enabled · 10 min limit");
+		expect(payloads.map(item => item.body.model).sort()).toEqual(["child", "main", "nested"]);
+		expect(payloads.every(item => !(PAYLOAD_ROUTE in item.body))).toBe(true);
+		expect(payloads.every(item => item.headers.get("authorization") === "Bearer local-worker-test-only")).toBe(true);
+		expect(clock.pending).toBe(0);
+	}, 15_000);
+
+	it("propagates parent cancellation across the bridge without stopping a sibling", async () => {
+		serve = ({ body, attempt }) => body.model === "sibling" && attempt > 1 ? success("surviving sibling")
+			: Response.json({ error: { message: "busy" } }, { status: 503 });
+		const childId = await bridge!.probe.open(registry, bus, root, "worker-a", 1, provider, "child");
+		const siblingId = await bridge!.probe.open(registry, bus, root, "sibling", 1, provider, "sibling");
+		installClock();
+		const parent = new AbortController();
+		const childResult = request("worker-a", "child", { signal: parent.signal });
+		await main.focus(childId, "worker-a");
+		await main.waitStatus(text => text?.includes(" at ") === true);
+		const siblingResult = request("sibling", "sibling");
+		await main.focus(siblingId, "sibling");
+		await main.waitStatus(text => text?.includes(" at ") === true);
+		parent.abort(new Error("parent task cancelled"));
+		expect((await childResult).stopReason).toBe("aborted");
+		expect(main.status).toContain("Retry 1 at");
+		await clock.advance(10_000);
+		expect(await siblingResult).toMatchObject({ stopReason: "stop", text: "surviving sibling" });
+		expect(main.status).toBe("Retries enabled · 5 min limit");
+		expect(payloads.filter(item => item.body.model === "child")).toHaveLength(1);
+		expect(payloads.filter(item => item.body.model === "sibling")).toHaveLength(2);
+		expect(clock.pending).toBe(0);
+	}, 15_000);
+
+	it("cancels an active worker-native request without replaying it or cancelling another worker", async () => {
+		const started = Promise.withResolvers<void>();
+		serve = ({ body }) => {
+			if (body.model !== "child") return success("independent worker");
+			started.resolve();
+			return new Response(new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(new TextEncoder().encode(frame({ type: "response.created", response: { id: "held" } })));
+				},
+			}), { headers: { "content-type": "text/event-stream" } });
+		};
+		await bridge!.probe.open(registry, bus, root, "worker-a", 1, provider, "child");
+		const siblingId = await bridge!.probe.open(registry, bus, root, "sibling", 1, provider, "sibling");
+		installClock();
+		const parent = new AbortController();
+		const cancelled = request("worker-a", "child", { signal: parent.signal });
+		await started.promise;
+		await main.focus(siblingId, "sibling");
+		parent.abort();
+		expect((await cancelled).stopReason).toBe("aborted");
+		expect(await request("sibling", "sibling")).toMatchObject({ stopReason: "stop", text: "independent worker" });
+		expect(main.status).toBe("Retries enabled · 5 min limit");
+		expect(payloads.filter(item => item.body.model === "child")).toHaveLength(1);
+		expect(clock.pending).toBe(0);
+	}, 15_000);
+
+	it("honors the native executor's shorter task runtime deadline while a worker sibling survives", async () => {
+		const dispatched = Promise.withResolvers<void>();
+		serve = ({ body, attempt }) => {
+			if (body.model === "child") dispatched.resolve();
+			return body.model === "sibling" && attempt > 1 ? success("surviving native task timeout")
+				: Response.json({ error: { message: "busy until task cancellation" } }, { status: 503 });
+		};
+		const siblingId = await bridge!.probe.open(registry, bus, root, "sibling", 1, provider, "sibling");
+		installClock();
+		// The executor owns its worker-local platform timer; the provider clock stays frozen on main.
+		const taskResult = bridge!.probe.runTask(registry, bus, root, "native-task", provider, "child", 2_000);
+		await dispatched.promise;
+		const taskRoute = routes.find(item => item.route.agentId === "native-task")!.route;
+		expect(taskRoute.kind).toBe("sub");
+		await main.focus(taskRoute.sessionId, "native-task");
+		await main.waitStatus(text => text?.includes(" at ") === true);
+		expect(main.status).toContain("Retry window ends 14:36");
+		const siblingResult = request("sibling", "sibling");
+		await main.focus(siblingId, "sibling");
+		await main.waitStatus(text => text?.includes(" at ") === true);
+		expect(await taskResult).toMatchObject({ aborted: true, exitCode: 1, abortReason: expect.stringContaining("task.maxRuntimeMs=2000") });
+		expect(main.status).toContain("Retry 1 at");
+		await clock.advance(10_000);
+		expect(await siblingResult).toMatchObject({ stopReason: "stop", text: "surviving native task timeout" });
+		expect(payloads.filter(item => item.body.model === "child")).toHaveLength(1);
+		expect(main.status).toBe("Retries enabled · 5 min limit");
+		expect(clock.pending).toBe(0);
+	}, 15_000);
+
+	it("uses the real event bus bridge to clear focused state on worker fallback to a nonintercepted provider", async () => {
+		const childId = await bridge!.probe.open(registry, bus, root, "worker-a", 1, provider, "child");
+		await main.focus(childId, "worker-a");
+		await main.waitStatus(text => text === "Retries enabled · 5 min limit");
+		await bridge!.probe.fallback("worker-a", nativeProvider, "native-summary");
+		await main.waitStatus(text => text === undefined);
+		expect((await request("worker-a", "native-summary", {}, nativeProvider)).stopReason).toBe("stop");
+		expect(main.status).toBeUndefined();
+		expect(payloads[0]!.body).not.toHaveProperty(PAYLOAD_ROUTE);
+		await bridge!.probe.fallback("worker-a", provider, "child");
+		await main.waitStatus(text => text === "Retries enabled · 5 min limit");
+		expect((await request("worker-a", "child")).stopReason).toBe("stop");
+		await bridge!.probe.fallback("worker-a", provider, "summary");
+		await main.waitStatus(text => text === undefined);
+		expect((await request("worker-a", "summary")).stopReason).toBe("stop");
+		expect(main.status).toBeUndefined();
+		await main.focus("unknown-worker-session", "unknown");
+		expect(main.status).toBeUndefined();
+		await main.focus(main.manager.getSessionId());
+		expect(main.status).toBe("Retries enabled · 10 min limit");
+		expect(payloads.every(item => !(PAYLOAD_ROUTE in item.body))).toBe(true);
+	}, 15_000);
+
+	it("leaves recognizable worker side requests and an untagged summarizer native without hiding the conversation", async () => {
+		serve = () => Response.json({ error: { message: "native side request failure" } }, { status: 400 });
+		const childId = await bridge!.probe.open(registry, bus, root, "worker-a", 1, provider, "child");
+		await main.focus(childId, "worker-a");
+		await main.waitStatus(text => text === "Retries enabled · 5 min limit");
+		installClock();
+		for (const side of [{ parentSessionId: "parent-provider" }, { forkEffortControls: true }]) {
+			const result = await request("worker-a", "child", side);
+			expect(result.stopReason).toBe("error");
+			expect(result.errorStatus).toBe(400);
+			expect(main.status).toBe("Retries enabled · 5 min limit");
+		}
+		const summary = await request("worker-a", "summary", { parentSessionId: "parent-provider" });
+		expect(summary.errorStatus).toBe(400);
+		expect(main.status).toBe("Retries enabled · 5 min limit");
+		expect(payloads).toHaveLength(3);
+		expect(payloads.every(item => !(PAYLOAD_ROUTE in item.body))).toBe(true);
+		expect(clock.pending).toBe(0);
+	}, 15_000);
+});
