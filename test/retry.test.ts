@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { AssistantMessageEvent, AssistantMessageEventStream, Model, ProviderRetry, StreamOptions } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, DiscardedAttemptReason, Model, ProviderRetry, StreamOptions } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/register-builtins";
 import { createRetryStream, hasRetryTag } from "../src/retry";
@@ -306,6 +306,58 @@ describe("meaningful-output watchdog and live replay safety", () => {
 		expect(clock.pending).toBe(0);
 	});
 
+	test("completed computer toolcall_end without argument deltas prevents replay and preserves the failed partial", async () => {
+		const clock = new Clock();
+		const item = {
+			type: "computer_call", id: "cu_completed", call_id: "call_completed", status: "completed",
+			action: { type: "click", button: "left", x: 12, y: 34 }, pending_safety_checks: [],
+		};
+		const live = streaming(clock, [
+			{ after: 0, data: [
+				{ type: "response.created", response: { id: "resp_computer" } },
+				{ type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress" } },
+				{ type: "response.output_item.done", output_index: 0, item },
+			].map(frame).join("") },
+			{ after: 5_000, error: new Error("Connection reset after completed computer call") },
+		]);
+		const f = fixture([live.step, success("must not replace the completed call")], { clock });
+		const result = await terminal(f, 700_000);
+		const calls = f.events.filter(event => event.type === "toolcall_end");
+		expect(calls).toHaveLength(1);
+		expect(calls[0]?.toolCall).toMatchObject({
+			type: "toolCall", name: "computer", arguments: {},
+			providerMetadata: { type: "computer", providerItemId: "cu_completed", actions: [item.action], pendingSafetyChecks: [] },
+		});
+		expect(f.events.filter(event => event.type === "toolcall_delta")).toHaveLength(0);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("Connection reset after completed computer call");
+		expect(AIError.is(result.errorId, AIError.Flag.RetriesExhausted)).toBe(false);
+		expect(result.content).toContainEqual(calls[0]!.toolCall);
+		expect(f.events.at(-1)).toMatchObject({ type: "error", error: result });
+		expect(f.upstream.requests.map(request => request.at)).toEqual([0]);
+		expect(clock.pending).toBe(0);
+	});
+
+	test("a forwarded toolcall_start without completed output remains replayable metadata", async () => {
+		const clock = new Clock();
+		const live = streaming(clock, [
+			{ after: 0, data: frame({
+				type: "response.output_item.added", output_index: 0,
+				item: { type: "function_call", id: "fc_unfinished", call_id: "call_unfinished", name: "run", arguments: "" },
+			}) },
+			{ after: 5_000, error: new Error("Connection reset before tool arguments") },
+		]);
+		const f = fixture([live.step, success("recovered before any tool output")], { clock, options: { acceptEmptyResponse: true } });
+		await clock.advance(5_000);
+		expect(f.events.filter(event => event.type === "toolcall_start")).toHaveLength(1);
+		expect(f.events.some(event => event.type === "toolcall_delta" || event.type === "toolcall_end")).toBe(false);
+		const result = await terminal(f, 10_000);
+		expect(result.stopReason).toBe("stop");
+		expect(result.content).toContainEqual(expect.objectContaining({ type: "text", text: "recovered before any tool output" }));
+		expect(f.upstream.requests.map(request => request.at)).toEqual([0, 15_000]);
+		expect(clock.pending).toBe(0);
+	});
+
 	test.each(["text", "tool"])("partial %s failure forwards live once and never replays", async kind => {
 		const clock = new Clock();
 		const prefix = kind === "text" ? textEvents("partial").slice(0, 4) : [
@@ -477,6 +529,54 @@ describe("request cancellation, local failures and reporting", () => {
 		expect(f.upstream.requests).toHaveLength(1);
 		expect(AIError.is(result.errorId, AIError.Flag.RetriesExhausted)).toBe(false);
 		expect(f.clock.pending).toBe(0);
+	});
+
+	test.each([
+		["empty-completion", false], ["empty-completion", true],
+		["provider-error", false], ["provider-error", true],
+	] satisfies Array<[DiscardedAttemptReason, boolean]>)("outer %s accounting precedes replacement with observer throwing=%s", async (reason, throws) => {
+		const clock = new Clock();
+		const discarded: Array<{ message: AssistantMessage; reason: DiscardedAttemptReason; at: number }> = [];
+		const order: string[] = [];
+		const billed: UpstreamStep = () => new Response(frame({
+			type: "response.done",
+			response: {
+				id: "resp_billed_outer", status: reason === "empty-completion" ? "completed" : "failed",
+				usage: { input_tokens: 11, output_tokens: 7, total_tokens: 18 },
+				...(reason === "provider-error" ? { error: { code: "invalid_request_error", message: "billed upstream rejection" } } : {}),
+			},
+		}), { headers: { "content-type": "text/event-stream" } });
+		const f = fixture([
+			billed,
+			request => { order.push("bare HTTP replacement"); return http(503)(request); },
+			request => { order.push("successful replacement"); return success("replacement usage only")(request); },
+		], { clock, options: { onDiscardedAttempt: (message, discardedReason) => {
+			discarded.push({ message, reason: discardedReason, at: clock.now() });
+			order.push("discarded billed completion");
+			if (throws) throw new Error("accounting observer failed");
+		} } });
+		await clock.advance(9_999);
+		expect(discarded).toHaveLength(0);
+		expect(f.upstream.requests.map(request => request.at)).toEqual([0]);
+		await clock.advance(1);
+		expect(discarded).toHaveLength(1);
+		expect(discarded[0]).toMatchObject({
+			reason, at: 10_000,
+			message: {
+				responseId: "resp_billed_outer", stopReason: reason === "empty-completion" ? "stop" : "error",
+				usage: { input: 11, output: 7, totalTokens: 18 },
+			},
+		});
+		expect(discarded[0]!.message.usage.cost.total).toBeGreaterThan(0);
+		expect(order).toEqual(["discarded billed completion", "bare HTTP replacement"]);
+		const result = await terminal(f, 20_000);
+		expect(result.stopReason).toBe("stop");
+		expect(result.content).toContainEqual(expect.objectContaining({ type: "text", text: "replacement usage only" }));
+		expect(result.usage).toMatchObject({ input: 5, output: 1, totalTokens: 6 });
+		expect(discarded).toHaveLength(1);
+		expect(order).toEqual(["discarded billed completion", "bare HTTP replacement", "successful replacement"]);
+		expect(f.upstream.requests.map(request => request.at)).toEqual([0, 10_000, 30_000]);
+		expect(clock.pending).toBe(0);
 	});
 
 	test("observer failures remain diagnostic and sensitive diagnostics never enter logs/reports", async () => {

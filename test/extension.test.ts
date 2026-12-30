@@ -294,6 +294,21 @@ describe("main-owned focused status", () => {
 		expect(first.statuses).toEqual([]);
 		expect(nested.statuses).toEqual([]);
 	});
+	it("forgets the previous persisted identity when the same runner starts a new session", async () => {
+		const [tagged] = models([{ name: "Sol [Retry]" }]);
+		const main = await session(tagged!);
+		const child = await session(tagged!, childAgent("child-a"));
+		const previous = main.manager.getSessionId();
+		await main.manager.newSession();
+		await main.runner.emit({ type: "session_start" });
+		expect(main.status).toBe("Retries enabled · 10 min limit");
+		await main.runner.emit({ type: "agent_view_changed", sessionId: previous, agentId: "Main", previousAgentId: undefined });
+		expect(main.status).toBeUndefined();
+		await main.focus(child, "child-a");
+		expect(main.status).toBe("Retries enabled · 5 min limit");
+		await main.focus(main);
+		expect(main.status).toBe("Retries enabled · 10 min limit");
+	});
 	it("uses the newly selected model on the next conversation start, without stealing child focus", async () => {
 		const [tagged, native] = models([{ name: "Sol [Retry]" }, { name: "Native" }]);
 		const main = await session(tagged!);
@@ -369,6 +384,10 @@ describe("main-owned focused status", () => {
 		cancellation.abort();
 		expect((await firstResult).stopReason).toBe("aborted");
 		await first.runner.emit({ type: "session_shutdown" });
+		expect(main.status).toBe("Retry 1 at 14:32 · Retry window ends 14:36");
+		await main.focus(first, "child-a");
+		expect(main.status).toBeUndefined();
+		await main.focus(sibling, "child-b");
 		expect(main.status).toBe("Retry 1 at 14:32 · Retry window ends 14:36");
 		await clock.advance(10_000);
 		expect((await siblingResult).stopReason).toBe("stop");

@@ -23,6 +23,10 @@ export function publishState(state: RetryState): void {
 	for (const listener of listeners) listener();
 }
 
+export function forgetState(sessionId: string): void {
+	if (states.delete(sessionId)) for (const listener of listeners) listener();
+}
+
 export function subscribeState(listener: () => void): () => void {
 	listeners.add(listener);
 	return () => {

@@ -11,7 +11,7 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { PAYLOAD_ROUTE, publishState, type RequestRoute } from "./state";
 
 const FIRST_OUTPUT_MS = 180_000;
-const WINDOWS = { main: 600_000, sub: 300_000 };
+export const WINDOWS = { main: 600_000, sub: 300_000 } as const;
 const DELAYS = [10_000, 20_000, 30_000, 60_000, 120_000];
 
 export interface RetryRuntime {
@@ -33,6 +33,18 @@ type Terminal = Extract<AssistantMessageEvent, { type: "done" | "error" }>;
 
 export function hasRetryTag(model: Pick<Model, "name">): boolean {
 	return /\[retry\]/i.test(model.name);
+}
+
+export function isRetryModel(model: Pick<Model, "name" | "api"> | undefined): boolean {
+	return model?.api === "openai-responses" && hasRetryTag(model);
+}
+
+function takeRoute(value: unknown): RequestRoute | undefined {
+	if (!value || typeof value !== "object") return undefined;
+	const body = value as Record<string, unknown>;
+	const route = body[PAYLOAD_ROUTE] as RequestRoute | undefined;
+	delete body[PAYLOAD_ROUTE];
+	return route;
 }
 
 export function nativeStream(model: Model, context: Context, options: StreamOptions): AssistantMessageEventStream {
@@ -94,7 +106,7 @@ function meaningful(event: AssistantMessageEvent): boolean {
 	switch (event.type) {
 		case "text_delta": case "thinking_delta": case "toolcall_delta": return event.delta.length > 0;
 		case "text_end": case "thinking_end": return event.content.length > 0;
-		case "image_end": return true;
+		case "image_end": case "toolcall_end": return true;
 		default: return false;
 	}
 }
@@ -126,20 +138,16 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 	return (model, context, options = {}) => {
 		const side = options.parentSessionId !== undefined || options.forkEffortControls === true
 			|| options.anthropicCompaction !== undefined || options.codexCompaction !== undefined;
-		const tagged = hasRetryTag(model);
+		const protectedModel = isRetryModel(model);
 		if (model.api !== "openai-responses") {
-			if (tagged) log.warn("cn-llm-helper: [Retry] requires openai-responses", { api: model.api });
+			if (hasRetryTag(model)) log.warn("cn-llm-helper: [Retry] requires openai-responses", { api: model.api });
 			return nativeStream(model, context, {
 				...options,
 				onPayload: async (...args) => {
 					const replacement = await options.onPayload?.(...args);
 					const value = replacement === undefined ? args[0] : replacement;
-					if (value && typeof value === "object") {
-						const body = value as Record<string, unknown>;
-						const route = body[PAYLOAD_ROUTE] as RequestRoute | undefined;
-						delete body[PAYLOAD_ROUTE];
-						if (route && !side) publishState({ route, enabled: false, phase: "enabled" });
-					}
+					const route = takeRoute(value);
+					if (route && !side) publishState({ route, enabled: false, phase: "enabled" });
 					return value;
 				},
 			});
@@ -242,13 +250,8 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 				catch (error) { localFailed = true; localError = error; throw error; }
 			}
 			if (signal?.aborted || lifetime.aborted) throw signal?.reason ?? lifetime.reason;
-			if (replacement && typeof replacement === "object") {
-				const body = replacement as Record<string, unknown>;
-				const marker = body[PAYLOAD_ROUTE] as RequestRoute | undefined;
-				delete body[PAYLOAD_ROUTE];
-				if (marker) route = marker;
-			}
-			if (!protectedRequest && tagged && !side && route) {
+			route = takeRoute(replacement) ?? route;
+			if (!protectedRequest && protectedModel && !side && route) {
 				protectedRequest = true;
 				preparedPayload = replacement;
 				usePreparedPayload = true;
@@ -257,6 +260,7 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 				throw reroute;
 			}
 			if (!protectedRequest) normal();
+			else upstreamStarted = true;
 			return replacement;
 		};
 		const base: StreamOptions = {
@@ -303,12 +307,19 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 				nativeRetry = retry;
 				startEpisode();
 			},
-			providerRetryWait: async (_delay, nativeSignal) => {
+			providerRetryWait: async (delay, nativeSignal) => {
 				if (localFailed) throw localError;
-				const failure = message(model, nativeRetry?.reason ?? "Empty upstream completion");
-				failure.errorStatus = nativeRetry?.status;
-				if (nativeRetry?.reason === "empty completion") failure.errorId = AIError.create(AIError.Flag.EmptyResponse);
-				await wait(failure, nativeSignal ? AbortSignal.any([signal, nativeSignal]) : signal);
+				const retry = nativeRetry;
+				nativeRetry = undefined;
+				const waitSignal = nativeSignal ? AbortSignal.any([signal, nativeSignal]) : signal;
+				if (!retry || committed) {
+					await sleep(delay, waitSignal);
+					return;
+				}
+				const failure = message(model, retry.reason ?? "Upstream failure");
+				failure.errorStatus = retry.status;
+				if (retry.reason === "empty completion") failure.errorId = AIError.create(AIError.Flag.EmptyResponse);
+				await wait(failure, waitSignal);
 				attempts++;
 				armFirstOutput();
 			},
@@ -349,6 +360,7 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 				while (true) {
 					attempts++;
 					upstreamStarted = false;
+					nativeRetry = undefined;
 					attemptAbort = new AbortController();
 					const signal = AbortSignal.any([lifetime, attemptAbort.signal]);
 					armFirstOutput();
@@ -377,6 +389,10 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 					const failure = empty ? message(model, "Empty upstream completion", result) : result;
 					if (empty) failure.errorId = AIError.create(AIError.Flag.EmptyResponse);
 					await wait(failure, lifetime);
+					try {
+						if (result.usage.totalTokens > 0 || result.usage.aiu !== undefined)
+							options.onDiscardedAttempt?.(result, empty ? "empty-completion" : "provider-error");
+					} catch {}
 				}
 			} catch (error) {
 				if (caller?.aborted || stop.signal.aborted) {
