@@ -55,8 +55,9 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 		}
 		if (state?.buffering && !state.compacting) {
 			const { elapsedMs, bytes } = state.buffering;
-			const size = bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KiB`;
-			fields.push(`Buffering ${Math.floor(elapsedMs / 1000)}s · ${size}`);
+			const thousands = bytes / 4_000;
+			const estimate = thousands < 1 ? "<1K" : `~${Math.round(thousands)}K`;
+			fields.push(`Buffering ${Math.floor(elapsedMs / 1000)}s · ${estimate} tokens`);
 			if (state.deadline !== undefined) fields.push(`Retry ${state.attempt} · Retry window ends ${clockTime(state.deadline)}`);
 		} else if (state?.enabled && !state.compacting) {
 			if (state.phase === "waiting" && state.nextRetryAt !== undefined && state.deadline !== undefined) {

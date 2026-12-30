@@ -14,7 +14,7 @@ In `models.yml`, add any combination of these tags to the model’s `name`, not 
 
 - `[Retry]` retries for up to 10 minutes after the first failure (5 for subagents).
 - `[Turn100]` compacts at 95 retained assistant responses to avoid the 100-turn limit.
-- `[Buffer]` holds each response until it validates. The footer shows elapsed time and received size instead of live output.
+- `[Buffer]` holds each response until it validates. Instead of live output, the footer shows elapsed time and estimated tokens received (roughly 1K tokens per 4 KB).
 
 `[Buffer]` alone keeps native retries. Add `[Retry]` to retry interrupted text, thinking or local tool calls before delivery. A valid text answer still ends the turn normally. Truncated output, failures with possible remote effects, and responses exceeding 8 MiB of output or 131,072 events stop delivery without replay.
 

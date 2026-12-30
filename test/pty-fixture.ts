@@ -72,7 +72,12 @@ async function makeSession(id: string, child: boolean, taggedModel = true, withP
     } });
     pi.registerCommand("cn-retry", { description: "Start a local scripted retry", handler: async () => {
       const childSession = sessions.find(item => item.agentKind === "sub" && item.model === tagged)!;
-      const live = streaming(clock, [{ after: 2_000, data: textEvents("secret").slice(0, 4).map(frame).join("") }]);
+      const live = streaming(clock, [
+        { after: 2_000, data: textEvents("secret").slice(0, 4).map(frame).join("") },
+        ...[3_994, 4_000, 3_000].map(bytes => ({
+          after: 2_000, data: frame({ type: "response.output_text.delta", delta: "x".repeat(bytes) }),
+        })),
+      ]);
       const upstream = new Upstream(clock, [http(503), live.step]);
       registry.registerProvider("pty-local", { stream: createRetryStream(pi.logger, clock) });
       const hook = getProviderHooks("pty-local")!.stream!;

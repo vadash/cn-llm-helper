@@ -75,11 +75,13 @@ test("native ConPTY renders combined focused protections, compaction and lazy re
     await waitFor(text => text.includes("Retry 1 requesting") && text.includes("Retry window ends 14:36"));
     capture("requesting");
     await returnToMain();
-    pty.write("/cn-buffer\r");
-    await waitFor(text => text.includes("Buffering 2s · 6 B") && text.includes("Retry window ends 14:36"));
-    capture("buffering");
-    await returnToMain();
-    expect(screen()).not.toContain("Buffering");
+    for (const [seconds, estimate] of [[2, "<1K"], [4, "~1K"], [6, "~2K"], [8, "~3K"]] as const) {
+      pty.write("/cn-buffer\r");
+      await waitFor(text => text.includes(`Buffering ${seconds}s · ${estimate} tokens`) && text.includes("Retry window ends 14:36"));
+      capture(`buffering-${seconds}s`);
+      await returnToMain();
+      expect(screen()).not.toContain("Buffering");
+    }
     pty.write("/cn-cancel\r");
     await waitFor(text => text.includes("Turns 24/100 · Auto-compact at 95 · Retries enabled (5 min)"));
     capture("cancelled");
