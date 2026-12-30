@@ -12,7 +12,7 @@ type ModelState = {
 	turnEnabled: boolean;
 };
 
-export type SessionState = ModelState & {
+type SessionState = ModelState & {
 	turns?: number;
 	pendingRefresh?: boolean;
 	compacting?: "snapcompact" | "soft" | false;
@@ -26,8 +26,12 @@ type RequestProgress = {
 	buffering?: { elapsedMs: number; bytes: number };
 };
 
-export type RequestPublisher = (progress?: RequestProgress) => void;
-type Entry = { session: SessionState; state: SessionState & RequestProgress };
+export type SessionUpdate =
+	| { type: "session" | "fallback"; session: SessionState }
+	| { type: "native"; route: RequestRoute }
+	| { type: "shutdown"; sessionId: string };
+
+type Entry = { session: SessionState; state: SessionState & RequestProgress; request?: RequestStatus };
 const states = new Map<string, Entry>();
 const listeners = new Set<() => void>();
 
@@ -35,37 +39,58 @@ function notify(): void {
 	for (const listener of listeners) listener();
 }
 
-function replace(session: SessionState): Entry {
-	const entry: Entry = { session, state: { ...session, phase: "enabled" } };
-	states.set(session.route.sessionId, entry);
+function replace(session: SessionState, request?: RequestStatus): void {
+	states.set(session.route.sessionId, { session, state: { ...session, phase: "enabled" }, request });
 	notify();
-	return entry;
 }
 
-export function publishState(session: SessionState, resetRequest = false): void {
-	const entry = states.get(session.route.sessionId);
-	if (!entry || resetRequest) {
-		replace(session);
+export function publishState(update: SessionUpdate): void {
+	if (update.type === "shutdown") {
+		if (states.delete(update.sessionId)) notify();
 		return;
 	}
+	if (update.type === "native") {
+		replace({ route: update.route, enabled: false, turnEnabled: false });
+		return;
+	}
+	const { session } = update;
+	const entry = states.get(session.route.sessionId);
+	// A worker's turn_end can arrive after the next request has started on main.
+	if (!entry || update.type === "fallback") return replace(session);
 	entry.session = session;
 	entry.state = { ...entry.state, ...session };
 	notify();
 }
 
-export function createStatePublisher(model: ModelState): RequestPublisher {
-	const id = model.route.sessionId;
-	const entry = replace({ ...states.get(id)?.session, ...model });
-	return progress => {
-		// A newer request, fallback or shutdown retires the previous publisher.
-		if (states.get(id) !== entry) return;
-		entry.state = progress ? { ...entry.session, ...progress } : { ...entry.session, phase: "enabled" };
-		notify();
-	};
-}
+export class RequestStatus {
+	private sessionId?: string;
 
-export function forgetState(sessionId: string): void {
-	if (states.delete(sessionId)) notify();
+	start(route: RequestRoute, enabled: boolean, turnEnabled: boolean): void {
+		// Payload preparation can repeat on retries, even after fallback retired this request.
+		if (this.sessionId !== undefined) return;
+		this.sessionId = route.sessionId;
+		replace({ ...states.get(route.sessionId)?.session, route, enabled, turnEnabled }, this);
+	}
+
+	private get current(): Entry | undefined {
+		const entry = this.sessionId === undefined ? undefined : states.get(this.sessionId);
+		return entry?.request === this ? entry : undefined;
+	}
+
+	progress(progress: RequestProgress): void {
+		const entry = this.current;
+		if (!entry) return;
+		entry.state = { ...entry.session, ...progress };
+		notify();
+	}
+
+	finish(): void {
+		const entry = this.current;
+		if (!entry) return;
+		entry.request = undefined;
+		entry.state = { ...entry.session, phase: "enabled" };
+		notify();
+	}
 }
 
 export function subscribeState(listener: () => void): () => void {
