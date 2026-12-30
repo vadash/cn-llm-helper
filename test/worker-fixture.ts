@@ -2,7 +2,7 @@ import { hostRoot } from "./host-resolver.ts";
 import { parentPort } from "node:worker_threads";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { WorkerThreadLink } from "@oh-my-pi/pi-coding-agent/thread/protocol";
 import type { RpcFrame } from "@oh-my-pi/pi-coding-agent/thread/rpc";
@@ -28,6 +28,7 @@ export interface WorkerTaskResult {
 export interface WorkerProbe {
 	open(registry: ModelRegistry, bus: EventBus, cwd: string, agentId: string, depth: number, provider: string, modelId: string): Promise<string>;
 	request(agentId: string, provider: string, modelId: string, options: WorkerRequest): Promise<WorkerResult>;
+	endTurn(agentId: string, message: AssistantMessage): Promise<void>;
 	fallback(agentId: string, provider: string, modelId: string): Promise<void>;
 	runTask(registry: ModelRegistry, bus: EventBus, cwd: string, agentId: string, provider: string, modelId: string, maxRuntimeMs: number): Promise<WorkerTaskResult>;
 	openNative(registry: ModelRegistry, bus: EventBus, cwd: string, agentId: string, depth: number, provider: string, modelId: string): Promise<string>;
@@ -106,6 +107,11 @@ const probe: WorkerProbe = {
 	async request(agentId, provider, modelId, options) {
 		const { owner, registry } = session(agentId);
 		return owner.request(find(registry, provider, modelId), options);
+	},
+	async endTurn(agentId, message) {
+		const { owner } = session(agentId);
+		owner.manager.appendMessage(message);
+		await owner.runner.emit({ type: "turn_end", turnIndex: 0, message, toolResults: [] });
 	},
 	async fallback(agentId, provider, modelId) {
 		const { owner, registry } = session(agentId);

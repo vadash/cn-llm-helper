@@ -11,6 +11,7 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { createRetryStream } from "../src/retry.ts";
 import { PAYLOAD_ROUTE, type RequestRoute } from "../src/state.ts";
 import { Clock } from "./clock.ts";
+import { retainedResponse } from "./history.ts";
 import { startWorkerBridge, type WorkerBridge } from "./worker-bridge.ts";
 import { frame, textEvents } from "./upstream.ts";
 import type { WorkerProbe } from "./worker-fixture.ts";
@@ -265,6 +266,26 @@ describe("native worker mirror and plugin lifecycle", () => {
 		expect(payloads.filter(item => item.body.model === "turn-nested")).toHaveLength(2);
 		expect(payloads.every(item => !(PAYLOAD_ROUTE in item.body))).toBe(true);
 	}, 15_000);
+	it("keeps a worker retry deadline across a late turn_end and retires it on fallback", async () => {
+		serve = () => Response.json({ error: { message: "busy" } }, { status: 503 });
+		const childId = await bridge!.probe.open(registry, bus, root, "worker-a", 1, provider, "turn-child");
+		await main.focus(childId, "worker-a");
+		await main.waitStatus(text => text?.startsWith("Turns 0/100") === true);
+		installClock();
+		const parent = new AbortController();
+		const pending = request("worker-a", "turn-child", { signal: parent.signal });
+		await main.waitStatus(text => text?.includes("Retry 1 at") === true);
+		await bridge!.probe.endTurn("worker-a", retainedResponse(find("turn-child"), 0));
+		await main.waitStatus(text => text?.startsWith("Turns 1/100") === true);
+		expect(main.status).toBe("Turns 1/100 · Retry 1 at 14:32 · Retry window ends 14:36");
+		await bridge!.probe.fallback("worker-a", nativeProvider, "native-summary");
+		await main.waitStatus(text => text === undefined);
+		parent.abort();
+		expect((await pending).stopReason).toBe("aborted");
+		await main.focus(childId, "worker-a");
+		expect(main.status).toBeUndefined();
+	}, 15_000);
+
 	it("routes concurrent main, worker and nested requests through the newest hook with actual role-specific windows", async () => {
 		serve = () => Response.json({ error: { message: "local overloaded upstream" } }, {
 			status: 503, headers: { "retry-after": "3600" },

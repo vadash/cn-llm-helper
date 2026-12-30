@@ -5,7 +5,7 @@ import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { createRetryStream } from "./retry.ts";
 import { EMERGENCY_LIMIT, hasBufferTag, hasRetryTag, hasTurnTag, isBufferModel, isRetryModel, isTurnLimitError, isTurnModel, sanitizedReason, TURN_THRESHOLD, WINDOWS } from "./protection.ts";
-import { forgetState, getState, PAYLOAD_ROUTE, publishState, type RequestRoute, type RetryState, subscribeState } from "./state.ts";
+import { forgetState, getState, PAYLOAD_ROUTE, publishState, type RequestRoute, type SessionState, subscribeState } from "./state.ts";
 import { type CompactMethod, type RetainedHistory, retainedHistory, successful } from "./turns.ts";
 
 const STATUS_KEY = "cn-llm-helper";
@@ -79,8 +79,8 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 		if (resetView || viewedSessionId === undefined) viewedSessionId = ctx.sessionManager.getSessionId();
 		unsubscribe ??= subscribeState(render);
 		unsubscribeBus ??= pi.events.on(STATE_CHANNEL, value => {
-			const update = value as RetryState | { sessionId: string };
-			if ("route" in update) publishState(update);
+			const update = value as { session: SessionState; resetRequest: boolean } | { sessionId: string };
+			if ("session" in update) publishState(update.session, update.resetRequest);
 			else forgetState(update.sessionId);
 		});
 	}
@@ -103,16 +103,14 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 		}
 	}
 
-	function update(state: TurnSession): void {
+	function update(state: TurnSession, resetRequest = false): void {
 		if (current !== state) return;
-		const prior = getState(state.route.sessionId);
-		const value: RetryState = {
-			...prior, route: state.route, enabled: isRetryModel(state.ctx.model), phase: prior?.phase ?? "enabled",
-			turnEnabled: isTurnModel(state.ctx.model), turns: state.turns,
-			pendingRefresh: state.pendingRefresh, compacting: state.compacting,
+		const session: SessionState = {
+			route: state.route, enabled: isRetryModel(state.ctx.model), turnEnabled: isTurnModel(state.ctx.model),
+			turns: state.turns, pendingRefresh: state.pendingRefresh, compacting: state.compacting,
 		};
-		publishState(value);
-		if (!isMainThread) pi.events.emit(STATE_CHANNEL, value);
+		if (isMainThread) publishState(session, resetRequest);
+		else pi.events.emit(STATE_CHANNEL, { session, resetRequest });
 	}
 
 	function release(): void {
@@ -120,11 +118,11 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 		current.lifetime.abort();
 		const sessionId = current.route.sessionId;
 		current = undefined;
-		forgetState(sessionId);
-		if (!isMainThread) pi.events.emit(STATE_CHANNEL, { sessionId });
+		if (isMainThread) forgetState(sessionId);
+		else pi.events.emit(STATE_CHANNEL, { sessionId });
 	}
 
-	function activate(ctx: ExtensionContext, resetView = false, recount = false): TurnSession {
+	function activate(ctx: ExtensionContext, change?: "switch" | "recount" | "fallback"): TurnSession {
 		const route = routeFor(ctx);
 		if (current?.route.sessionId !== route.sessionId) release();
 		if (!current) {
@@ -132,7 +130,7 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 				lifetime: new AbortController(), pendingRefresh: false, compacting: false, blocked: false, emergencies: 0 };
 		} else {
 			current.ctx = ctx;
-			if (recount) {
+			if (change === "switch" || change === "recount") {
 				current.lifetime.abort();
 				Object.assign(current, retainedHistory(ctx.sessionManager.getBranch()), {
 					lifetime: new AbortController(), pendingRefresh: false, compacting: false, blocked: false, emergencies: 0, runSignal: undefined,
@@ -140,9 +138,9 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 			}
 		}
 		register(ctx);
-		attachUI(ctx, resetView);
+		attachUI(ctx, change === "switch");
 		diagnose(ctx);
-		update(current);
+		update(current, change === "fallback");
 		return current;
 	}
 
@@ -206,13 +204,13 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 		}
 	}
 
-	pi.on("session_start", (_event, ctx) => { activate(ctx, true, true); });
-	pi.on("session_switch", (_event, ctx) => { activate(ctx, true, true); });
-	pi.on("session_clear", (_event, ctx) => { activate(ctx, false, true); });
-	pi.on("session_branch", (_event, ctx) => { activate(ctx, false, true); });
-	pi.on("session_tree", (_event, ctx) => { activate(ctx, false, true); });
+	pi.on("session_start", (_event, ctx) => { activate(ctx, "switch"); });
+	pi.on("session_switch", (_event, ctx) => { activate(ctx, "switch"); });
+	pi.on("session_clear", (_event, ctx) => { activate(ctx, "recount"); });
+	pi.on("session_branch", (_event, ctx) => { activate(ctx, "recount"); });
+	pi.on("session_tree", (_event, ctx) => { activate(ctx, "recount"); });
 	pi.on("before_agent_start", (_event, ctx) => { activate(ctx); });
-	pi.on("retry_fallback_applied", (_event, ctx) => { activate(ctx); });
+	pi.on("retry_fallback_applied", (_event, ctx) => { activate(ctx, "fallback"); });
 	pi.on("before_provider_request", (event, ctx) => {
 		diagnose(ctx);
 		if (ctx.model?.api !== "openai-responses" || !providers.has(ctx.model.provider)) return;

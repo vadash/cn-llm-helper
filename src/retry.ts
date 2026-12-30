@@ -10,7 +10,7 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { ResponseBuffer } from "./buffer";
 import { DELAYS, emptyStop, FIRST_OUTPUT_MS, hasBufferTag, hasRetryTag, hasTurnTag, internalFailure, isBufferModel, isRetryModel, isTurnLimitError, isTurnModel, sanitizedReason, WINDOWS } from "./protection";
-import { createStatePublisher, PAYLOAD_ROUTE, publishState, type RequestRoute, type RetryState } from "./state";
+import { createStatePublisher, PAYLOAD_ROUTE, publishState, type RequestPublisher, type RequestRoute } from "./state";
 
 export interface RetryRuntime {
 	now(): number;
@@ -121,7 +121,7 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 					const replacement = await options.onPayload?.(...args);
 					const value = replacement === undefined ? args[0] : replacement;
 					const route = await takeRoute(value);
-					if (route && !side) publishState({ route, enabled: false, turnEnabled: false, phase: "enabled" });
+					if (route && !side) publishState({ route, enabled: false, turnEnabled: false }, true);
 					return value;
 				},
 			});
@@ -145,7 +145,7 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 		const watchdog = new Error("Upstream produced no meaningful output within 180000ms");
 		const expired = new Error("Retry recovery deadline reached");
 		let route: RequestRoute | undefined;
-		let updateState: ((state: RetryState) => void) | undefined;
+		let updateState: RequestPublisher | undefined;
 		let protectedRequest = false;
 		let preparedPayload: unknown;
 		let usePreparedPayload = false;
@@ -166,9 +166,6 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 		let nativeRetry: ProviderRetry | undefined;
 		let nativeTurnLimit: ProviderRetry | undefined;
 
-		const normal = () => {
-			if (route && !side) updateState?.({ route, enabled: protectedRequest, turnEnabled: turnModel, phase: "enabled" });
-		};
 		const diagnostic = (level: keyof Log, action: string, failure?: AssistantMessage, extra: Record<string, unknown> = {}) => {
 			log[level](`cn-llm-helper: ${action}`, {
 				sessionId: route?.sessionId, agentId: route?.agentId, requestId: options.sessionId,
@@ -207,12 +204,12 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 			const local = baseDelay + (time.random() * 2 - 1) * (baseDelay * 0.2);
 			const delay = Math.max(local, serverWait(headers, time.now()));
 			const nextRetryAt = time.now() + delay;
-			updateState?.({ route: route!, enabled: true, turnEnabled: turnModel, phase: "waiting", attempt: failures, nextRetryAt, deadline });
+			updateState?.({ phase: "waiting", attempt: failures, nextRetryAt, deadline });
 			diagnostic("warn", "waiting", failure, { nextRetryAt });
 			report(failure.errorMessage ?? "Upstream failure", delay, failure);
 			await sleep(Math.min(delay, Math.max(0, deadline! - time.now())), signal);
 			if (time.now() >= deadline!) { deadlineAbort.abort(expired); throw expired; }
-			updateState?.({ route: route!, enabled: true, turnEnabled: turnModel, phase: "requesting", attempt: failures, deadline });
+			updateState?.({ phase: "requesting", attempt: failures, deadline });
 			diagnostic("debug", "requesting", failure);
 			report("Retry requesting", 0, failure);
 		};
@@ -229,17 +226,15 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 			if (signal?.aborted || lifetime.aborted) throw signal?.reason ?? lifetime.reason;
 			try { route = await takeRoute(replacement, turnModel && !side ? caller : undefined) ?? route; }
 			catch (error) { localFailed = true; localError = error; throw error; }
-			if (route && !side) updateState ??= createStatePublisher({ route, enabled: protectedModel, turnEnabled: turnModel, phase: "enabled" });
+			if (route && !side) updateState ??= createStatePublisher({ route, enabled: protectedModel, turnEnabled: turnModel });
 			if (!protectedRequest && protectedModel && !side && route) {
 				protectedRequest = true;
 				preparedPayload = replacement;
 				usePreparedPayload = true;
-				normal();
 				// register-builtins copies options before the payload callback. Re-dispatch before fetch so unknown routes retain native HTTP budgets.
 				throw reroute;
 			}
-			if (!protectedRequest) normal();
-			else upstreamStarted = true;
+			if (protectedRequest) upstreamStarted = true;
 			if (bufferModel && route) buffer ??= new ResponseBuffer(time.now(), replacement);
 			return replacement;
 		};
@@ -349,7 +344,7 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 					}
 					if (buffer && route) {
 						const now = time.now();
-						if (buffer.add(event, now)) updateState?.({ route, enabled: protectedRequest, turnEnabled: turnModel,
+						if (buffer.add(event, now)) updateState?.({
 							phase: failures ? "requesting" : "enabled", attempt: failures, deadline,
 							buffering: { bytes: buffer.bytes, elapsedMs: now - buffer.started } });
 					} else {
@@ -449,7 +444,7 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 				clearFirstOutput();
 				if (deadlineTimer !== undefined) time.clearTimeout(deadlineTimer);
 				stop.abort();
-				normal();
+				updateState?.();
 			}
 		})();
 		return outer;
