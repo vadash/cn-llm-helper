@@ -2,7 +2,7 @@ OMP extension for `openai-responses` models, including Sol and Astra on Anyroute
 
 ## Install
 
-Disable `anyrouter-helper` and `xingchi-helper` first if installed.
+Disable `anyrouter-helper` and `xingchi-helper` first if installed. Their provider hooks compete with this extension.
 
 ```sh
 omp install https://github.com/vadash/cn-llm-helper
@@ -10,13 +10,15 @@ omp install https://github.com/vadash/cn-llm-helper
 
 ## Model setup
 
-Add tags to the model’s `name` in `models.yml` (case-insensitive):
+In `models.yml`, add any combination of these tags to the model’s `name`, not its `id`. Tags are case-insensitive.
 
 - `[Retry]` retries for up to 10 minutes after the first failure (5 for subagents).
 - `[Turn100]` compacts at 95 retained assistant responses to avoid the 100-turn limit.
-- `[Buffer]` holds each response until it validates. The footer shows elapsed time and received size instead of live output. Combine with `[Retry]` to retry interrupted text, thinking or local tool calls before delivery. Alone it keeps native retries. Truncation, possible remote effects on failure, or exceeding 8 MiB of output or 131,072 events stops delivery. A valid text answer still ends the turn normally.
+- `[Buffer]` holds each response until it validates. The footer shows elapsed time and received size instead of live output.
 
-Set `compactionModel` as shown on each tagged model. Leave the summarizer **untagged**.
+`[Buffer]` alone keeps native retries. Add `[Retry]` to retry interrupted text, thinking or local tool calls before delivery. A valid text answer still ends the turn normally. Truncated output, failures with possible remote effects, and responses exceeding 8 MiB of output or 131,072 events stop delivery without replay.
+
+Set `compactionModel` on each tagged model. Use a separate **untagged** summarizer.
 
 ```yaml
 providers:

@@ -6,14 +6,19 @@
 
 Provider hooks run on main, even for workers. Route by the owning session’s persisted ID and actual agent role, not the last hook registration or provider session ID (`/fresh` can rotate it). Unknown routes stay native. Strip `PAYLOAD_ROUTE` before transmission. Use native signals, not prompt text, to bypass side requests and compaction.
 
-Keep deadlines and cancellation per request, turn state per session. Share only routing and [status](state.ts). User, parent, shutdown and task cancellation take priority: stop transport, waits and maintenance without fallback or unwanted continuation. Never cancel siblings.
+Keep deadlines and cancellation per request, turn state per session. Share only routing and status. User, parent, shutdown and task cancellation take priority: stop transport, waits and maintenance without fallback or unwanted continuation. Never cancel siblings.
 
-## Retries
+## Delivery and replay
 
-In [retry.ts](retry.ts), call the native adapter directly; the top-level dispatcher would recurse. Preserve auth, prepared payload callbacks and live streaming. Limit protected HTTP attempts to one per try. `[Turn100]` alone must retain native retry policy for ordinary failures.
+In [retry.ts](retry.ts), call the native adapter directly; the top-level dispatcher would recurse. Preserve auth and prepared payload callbacks. With `[Retry]`, limit HTTP attempts to one per try and retry all upstream failures before committed output, including auth, billing, malformed or empty responses, but not local errors. Without `[Retry]`, keep native retries for ordinary failures, even with `[Turn100]` or `[Buffer]`.
 
-- Retry all upstream failures before output, including auth, billing, malformed or empty responses, but not local errors. Stream immediately unless `[Buffer]` is enabled. Never replay committed text or tool calls; pass live partial failures to OMP.
-- `[Buffer]` holds one response until the terminal status, content and completed calls validate. Drop failed output, not its usage. Keep native retry policy without `[Retry]`. Never replay possible hosted effects, truncated output or local capacity failures. Update focused progress on incoming events, not a polling timer.
+- Stream immediately by default. Never replay committed text or tool calls; pass live partial failures to OMP.
+- With `[Buffer]`, [buffer.ts](buffer.ts) holds one response until the terminal status, content and completed calls validate. Drop failed output, not its usage. Never replay possible hosted effects, truncated output or local capacity failures. Update focused progress on incoming events, not a polling timer.
+
+## Retry timing
+
+[Timing](timing.ts) applies one `[Retry]` window to both native recovery and extension retries. Native polling consumes time but must not advance backoff.
+
 - Allow three minutes per attempt to first meaningful output. Headers, keepalives and start metadata don’t qualify. This is not a generation timeout. The initial wait can precede the retry window.
 - The first failure starts one deadline: ten minutes for main, five for any child. Include waits, native recovery and in-flight retries. Changing errors or re-entering the same failed request cannot renew it. Success ends the episode; a different fallback model gets its own window.
 - Wait 10, 20, 30, 60, then 120 seconds repeatedly, with uniform ±20% jitter. Longer valid `Retry-After` or `retry-after-ms` values are floors. If too long, wait cancellably until expiry; never retry early or extend the deadline.
@@ -21,7 +26,7 @@ In [retry.ts](retry.ts), call the native adapter directly; the top-level dispatc
 
 ## Turns and recovery
 
-[turns.ts](turns.ts) counts retained successful assistant responses on the active branch, not prompts, attempts or tool calls. Text and parallel tools each count as one response. Respect resets and `firstKeptEntryId`, which can precede the compaction record. Rebuild on resume without sending requests or restoring timers. Model changes affect tags, not history.
+[RetainedHistory](turns.ts) counts successful assistant responses retained on the active branch, not prompts, attempts or tool calls. Text and parallel tools each count as one response. Respect resets and `firstKeptEntryId`, which can precede the compaction record. Rebuild on resume without sending requests or restoring timers. Model changes affect tags, not history.
 
 In [index.ts](index.ts), trigger one foreground compaction at 95+ after the tool batch. Never await it inside a callback that blocks the loop: native abort can wait for that same loop. A request can race `turn_end`.
 
@@ -30,6 +35,8 @@ In [index.ts](index.ts), trigger one foreground compaction at 95+ after the tool
 - With `[Turn100]`, handle the upstream `session_turn_limit_exceeded` token before generic retries, subject to cancellation and replay safety. Allow one emergency compaction using the same method rules and exactly one continuation. Failure or repeat rejection returns control to OMP, not another retry window. Only a later successful response renews the allowance. Without this tag, use ordinary policy.
 
 ## Focus and diagnostics
+
+[Session status](state.ts) must preserve in-flight retry and buffering progress across a late worker `turn_end`. A newer request, fallback or shutdown retires the old request: its updates and completion must not change the new status. Finishing the current request clears progress, not turn history.
 
 Only interactive main writes the native status line. On `agent_view_changed`, immediately show the viewed session or clear unknown/untagged state. Refresh tags on the next request. Distinguish retry wait time from requesting, show the deadline, and replace stale counts with the compaction method or pending refresh. Respect hidden status; no polling or chat updates.
 

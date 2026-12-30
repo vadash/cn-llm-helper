@@ -6,10 +6,12 @@ Run one file with `bun test ./test/retry.test.ts`, substituting the relevant fil
 
 | Change | Test files | Group |
 | --- | --- | --- |
-| Streaming, timing, cancellation, replay safety | [retry](retry.test.ts), [recovery](recovery.test.ts) for native retries, WebSocket recovery and polling | `bun run test:focused` |
+| Streaming, buffering, cancellation, replay safety | [retry](retry.test.ts) | `bun run test:focused` |
+| Retry timing across extension retries, native retries, WebSocket recovery and polling | [retry](retry.test.ts), [recovery](recovery.test.ts) | `bun run test:focused` |
 | Tags, retained history, compaction, status | [extension](extension.test.ts) | `bun run test:focused` |
-| Installation, native fallback, `/fresh`, tool effects or continuation | [install](install.test.ts), [host](host.test.ts) | `bun run test:host` |
-| Worker routing, nested agents, sibling isolation | [worker](worker.test.ts) | `bun run test:host` |
+| Installation and extension loading | [install](install.test.ts) | `bun run test:host` |
+| Native fallback, `/fresh`, tool effects or continuation | [host](host.test.ts) | `bun run test:host` |
+| Worker routing, late turn updates, fallback during retry, nested agents, sibling isolation | [worker](worker.test.ts) | `bun run test:host` |
 | Visible footer, focus switching or hiding status | [pty](pty.test.ts) | `bun run test:pty` |
 
 Exercise the extension lifecycle or the real Responses adapter with [Clock](clock.ts) and [Upstream](upstream.ts). Control jitter and advance fake time; never use paid requests or wait real minutes. Assert observable outcomes, not private maps or helper calls.
