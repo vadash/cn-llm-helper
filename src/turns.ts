@@ -2,7 +2,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { assistantTurnProducedOutput } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { EMERGENCY_LIMIT } from "./protection";
+import { EMERGENCY_LIMIT, TURN_THRESHOLD } from "./protection";
 
 export type CompactMethod = "snapcompact" | "soft";
 
@@ -12,9 +12,9 @@ export function successful(message: AgentMessage): message is AssistantMessage {
 
 export class RetainedHistory {
 	readonly turns: number = 0;
-	method: CompactMethod = "snapcompact";
 	pendingRefresh = false;
-	blocked = false;
+	private method: CompactMethod = "snapcompact";
+	private blocked = false;
 	private readonly responseId?: string;
 	private compactionId?: string;
 	private emergencies = 0;
@@ -68,9 +68,17 @@ export class RetainedHistory {
 		if (next.responseId && next.responseId !== this.responseId) return next;
 	}
 
-	takeEmergency(): boolean {
-		if (this.blocked || this.emergencies >= EMERGENCY_LIMIT) return false;
-		this.emergencies++;
-		return true;
+	beginCompaction(trigger: "threshold" | "emergency"): CompactMethod | undefined {
+		if (this.blocked) return;
+		if (trigger === "emergency") {
+			if (this.emergencies >= EMERGENCY_LIMIT) return;
+			this.emergencies++;
+		} else if (this.pendingRefresh || this.turns < TURN_THRESHOLD) return;
+		return this.method;
+	}
+
+	failed(step: CompactMethod | "continuation"): CompactMethod | undefined {
+		if (step === "snapcompact") return "soft";
+		this.blocked = true;
 	}
 }

@@ -148,26 +148,30 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 		return current !== state || signal.aborted;
 	}
 
-	async function compact(state: TurnSession, emergency: boolean, continueTools: boolean): Promise<void> {
-		if (state.compacting || state.history.blocked || state.lifetime.signal.aborted || state.runSignal?.aborted) return;
+	async function compact(state: TurnSession, trigger: "threshold" | "emergency", continueTools: boolean): Promise<void> {
 		const signal = state.lifetime.signal;
-		state.compacting = state.history.method;
-		update(state);
-		if (emergency) notice(state, "Emergency turn-limit recovery started");
+		if (state.compacting || signal.aborted || state.runSignal?.aborted) return;
+		let method = state.history.beginCompaction(trigger);
+		if (!method) {
+			if (trigger === "emergency") notice(state, "Turn-limit recovery exhausted; returning control to native policy", true);
+			return;
+		}
+		state.compacting = method;
+		if (trigger === "emergency") notice(state, "Emergency turn-limit recovery started");
 		try {
-			for (const method of state.history.method === "snapcompact" ? ["snapcompact", "soft"] as const : ["soft"] as const) {
-				state.compacting = method;
+			while (method) {
 				update(state);
 				notice(state, `Compaction started with ${method === "snapcompact" ? "Snapcompact" : "Soft"}`);
 				try {
 					await state.ctx.compact({ mode: method, suppressContinuation: true, signal });
 				} catch (error) {
 					if (error instanceof CompactionCancelledError || cancelled(state, signal)) return;
-					if (method === "snapcompact") {
+					method = state.history.failed(method);
+					if (method) {
 						notice(state, "Snapcompact failed; trying Soft once", true, error);
+						state.compacting = method;
 						continue;
 					}
-					state.history.blocked = true;
 					notice(state, "Soft compaction failed; automatic compaction waits for new assistant data", true, error);
 					return;
 				}
@@ -182,7 +186,7 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 			}
 		} catch (error) {
 			if (!cancelled(state, signal)) {
-				state.history.blocked = true;
+				state.history.failed("continuation");
 				notice(state, "Compaction recovery could not continue; native recovery remains in control", true, error);
 			}
 		} finally {
@@ -224,21 +228,17 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 		if (!history) return;
 		state.history = history;
 		update(state);
-		if (isTurnModel(ctx.model) && history.turns >= TURN_THRESHOLD) {
+		if (isTurnModel(ctx.model)) {
 			// Notifications do not hold the loop's persistence/abort barrier.
-			void compact(state, false, event.message.stopReason === "toolUse");
+			void compact(state, "threshold", event.message.stopReason === "toolUse");
 		}
 	});
 	pi.on("agent_end", (event, ctx) => {
 		const state = activate(ctx);
 		const message = event.messages.findLast((candidate): candidate is AssistantMessage => candidate.role === "assistant");
 		if (!message || event.willContinue || !isTurnModel(ctx.model) || !isTurnLimitError(message)
-			|| message.stopReason === "aborted" || replayUnsafe(message) || state.compacting) return;
-		if (!state.history.takeEmergency()) {
-			notice(state, "Turn-limit recovery exhausted; returning control to native policy", true);
-			return;
-		}
-		void compact(state, true, true);
+			|| replayUnsafe(message)) return;
+		void compact(state, "emergency", true);
 	});
 	pi.on("agent_view_changed", (event, ctx) => {
 		attachUI(ctx);
