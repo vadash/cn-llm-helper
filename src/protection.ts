@@ -7,6 +7,18 @@ export const DELAYS = [10_000, 20_000, 30_000, 60_000, 120_000] as const;
 export const TURN_THRESHOLD = 95;
 export const EMERGENCY_LIMIT = 1;
 
+export function sanitizedReason(message?: string): string | undefined {
+	if (!message) return undefined;
+	// Provider diagnostics can quote the prompt, so logs use categories while the native result retains the diagnostic.
+	if (/^Retry (?:requesting|recovered|cancelled)$/.test(message)) return message;
+	if (/^Retry exhausted:/.test(message)) return "Retry exhausted";
+	if (/empty/i.test(message)) return "Empty upstream completion";
+	if (/timeout|timed out|no meaningful output/i.test(message)) return "Upstream output timeout";
+	if (/connection|network|socket|reset/i.test(message)) return "Upstream connection failure";
+	if (/abort|cancel/i.test(message)) return "Request cancelled";
+	return "Upstream request failed";
+}
+
 export function hasRetryTag(model: Pick<Model, "name">): boolean {
 	return /\[retry\]/i.test(model.name);
 }

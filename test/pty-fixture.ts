@@ -102,10 +102,8 @@ async function makeSession(id: string, child: boolean, taggedModel = true, withP
         if (event.type === "manual_compaction_end" && event.result) { unsubscribe(); completed.resolve(); }
       });
       compactDone = completed.promise;
-      seedHistory(target.sessionManager, target.model!, 71);
-      const last = target.sessionManager.getBranch().findLast(entry => entry.type === "message" && entry.message.role === "assistant");
-      if (!last || last.type !== "message" || last.message.role !== "assistant") throw new Error("Missing retained response");
-      await target.extensionRunner!.emit({ type: "turn_end", turnIndex: 0, message: last.message, toolResults: [] });
+      seedHistory(target.sessionManager, target.model!, 70);
+      void target.prompt("Finish the next retained response").catch(error => { target.extensionRunner!.getUIContext().notify(String(error), "error"); });
       await mode.focusAgentSession("ChildA");
     } });
     pi.registerCommand("cn-compact-release", { description: "Complete native compaction", handler: async () => {
@@ -118,14 +116,12 @@ async function makeSession(id: string, child: boolean, taggedModel = true, withP
       const target = sessionsById.get("ChildA")!;
       summaryFailure = true;
       const count = target.sessionManager.buildSessionContext().messages.filter(message => message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted").length;
-      seedHistory(target.sessionManager, target.model!, 95 - count);
+      seedHistory(target.sessionManager, target.model!, 94 - count);
       const failed = Promise.withResolvers<void>();
       const unsubscribe = target.subscribe(event => {
         if (event.type === "manual_compaction_end" && event.errorMessage?.includes("Local summary rejected")) { unsubscribe(); failed.resolve(); }
       });
-      const last = target.sessionManager.getBranch().findLast(entry => entry.type === "message" && entry.message.role === "assistant");
-      if (!last || last.type !== "message" || last.message.role !== "assistant") throw new Error("Missing retained response");
-      await target.extensionRunner!.emit({ type: "turn_end", turnIndex: 1, message: last.message, toolResults: [] });
+      await target.prompt("Finish the next retained response");
       await failed.promise;
       await mode.focusAgentSession("ChildA");
     } });

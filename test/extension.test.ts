@@ -78,6 +78,7 @@ interface SessionFixture {
 	manager: SessionManager;
 	statuses: Array<string | undefined>;
 	diagnostics: string[];
+	diagnosticFields: unknown[];
 	readonly status: string | undefined;
 	select(model: Model): void;
 	start(): Promise<void>;
@@ -162,14 +163,15 @@ async function session(model: Model, agent = mainAgent, interactive = agent.kind
 	let selected = model;
 	const statuses: Array<string | undefined> = [];
 	const diagnostics: string[] = [];
+	const diagnosticFields: unknown[] = [];
 	const statusWaiters: Array<{ predicate: (text: string | undefined) => boolean; resolve: () => void }> = [];
 	const runtime = new ExtensionRuntime();
 	const extension = await loadExtensionFromFactory(pi => {
 		const logger: typeof pi.logger = {
 			...pi.logger,
 			debug: () => {},
-			warn: message => { diagnostics.push(message); },
-			error: message => { diagnostics.push(message); },
+			warn: (message, fields) => { diagnostics.push(message); diagnosticFields.push(fields); },
+			error: (message, fields) => { diagnostics.push(message); diagnosticFields.push(fields); },
 		};
 		Object.defineProperty(pi, "logger", { value: logger });
 		cnLlmHelper(pi);
@@ -201,7 +203,7 @@ async function session(model: Model, agent = mainAgent, interactive = agent.kind
 	runners.push(runner);
 	await runner.emit({ type: "session_start" });
 	return {
-		runner, manager, statuses, diagnostics, compactions, continuations,
+		runner, manager, statuses, diagnostics, diagnosticFields, compactions, continuations,
 		get status() { return statuses.at(-1); },
 		select(next: Model) { selected = next; },
 		async start() { await runner.emitBeforeAgentStart("test", undefined, []); },
@@ -251,7 +253,7 @@ describe("extension activation through native lifecycle", () => {
 			const owner = await session(model!);
 			expect(owner.status).toBe("Retries enabled · 10 min limit");
 			const payload = await owner.runner.emitBeforeProviderRequest({ input: [] }, model);
-			expect(payload).toEqual({ input: [], [PAYLOAD_ROUTE]: { sessionId: owner.manager.getSessionId(), agentId: "Main", kind: "main" } });
+			expect(payload).toMatchObject({ input: [], [PAYLOAD_ROUTE]: { sessionId: owner.manager.getSessionId(), agentId: "Main", kind: "main" } });
 		});
 	}
 	for (const name of ["xingchi anyrouter", "Sol [INF]", "Sol [ Retry ]", "Sol Retry", "Sol [ Turn100 ]", "Sol Turn100"]) {
@@ -445,6 +447,20 @@ describe("main-owned focused status", () => {
 });
 
 describe("retained assistant turns through native lifecycle", () => {
+	for (const content of [[], [{ type: "text" as const, text: " \n " }], [{ type: "thinking" as const, thinking: "unsigned reasoning" }]]) {
+		it("does not count or compact empty stops that native recovery will discard", async () => {
+			const [model] = models([{ name: "Sol [Turn100]" }]);
+			const owner = await session(model!, mainAgent, true, { seed: manager => seedTurns(manager, 94) });
+			await complete(owner, { ...assistant(), content });
+			expect(owner.status).toBe("Turns 94/100 · Auto-compact at 95");
+			expect(owner.compactions).toEqual([]);
+			await recordCompaction(owner.manager, owner.runner, "remote", owner.manager.getBranch()[90]!.id);
+			await complete(owner, { ...assistant(), content });
+			expect(owner.status).toBe("Context compacted · waiting for next response");
+			await complete(owner);
+			expect(owner.status).toBe("Turns 5/100 · Auto-compact at 95");
+		});
+	}
 	for (const [name, expected] of [
 		["Sol [Turn100]", "Turns 4/100 · Auto-compact at 95"],
 		["Astra [tUrN100] [rEtRy]", "Turns 4/100 · Auto-compact at 95 · Retries enabled (10 min)"],
@@ -636,6 +652,20 @@ describe("recorded compaction methods and failure isolation", () => {
 		await owner.waitStatus(text => text === "Context compacted · waiting for next response");
 		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact", "soft", "snapcompact", "soft"]);
 	});
+	it("reports sanitized compaction failure status and category without private diagnostics", async () => {
+		const [model] = models([{ name: "Sol [Turn100]" }]);
+		const owner = await session(model!, mainAgent, true, {
+			seed: manager => seedTurns(manager, 94),
+			compact: async () => { throw Object.assign(new Error("private payload https://secret.invalid?key=secret"), { status: 503 }); },
+		});
+		await complete(owner);
+		await owner.waitStatus(text => text === "Turns 95/100 · Auto-compact at 95");
+		expect(owner.diagnosticFields).toContainEqual(expect.objectContaining({
+			sessionId: owner.manager.getSessionId(), agentId: "Main", method: "soft", status: 503, reason: "Upstream request failed",
+		}));
+		expect(JSON.stringify(owner.diagnosticFields)).not.toContain("secret");
+		expect(owner.continuations).toEqual([]);
+	});
 	it("does not churn unchanged history after Soft fails, and failed attempts do not advance the method", async () => {
 		const [model] = models([{ name: "Sol [Turn100]" }]);
 		const owner = await session(model!, mainAgent, true, {
@@ -785,7 +815,7 @@ describe("combined focused turn and retry activity", () => {
 		await main.focus(child, "nested");
 		expect(main.status).toBe("Turns 7/100 · Auto-compact at 95 · Retries enabled (5 min)");
 		const payload = await main.runner.emitBeforeProviderRequest({}, model);
-		expect(payload).toEqual({ [PAYLOAD_ROUTE]: { sessionId: main.manager.getSessionId(), agentId: "Main", kind: "main" } });
+		expect(payload).toMatchObject({ [PAYLOAD_ROUTE]: { sessionId: main.manager.getSessionId(), agentId: "Main", kind: "main" } });
 		await main.focus(main);
 		expect(main.status).toBe("Turns 0/100 · Auto-compact at 95 · Retries enabled (10 min)");
 	});

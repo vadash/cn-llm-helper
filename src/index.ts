@@ -1,9 +1,10 @@
 import { isMainThread } from "node:worker_threads";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { createRetryStream } from "./retry.ts";
-import { EMERGENCY_LIMIT, hasRetryTag, hasTurnTag, isRetryModel, isTurnLimitError, isTurnModel, TURN_THRESHOLD, WINDOWS } from "./protection.ts";
+import { EMERGENCY_LIMIT, hasRetryTag, hasTurnTag, isRetryModel, isTurnLimitError, isTurnModel, sanitizedReason, TURN_THRESHOLD, WINDOWS } from "./protection.ts";
 import { forgetState, getState, PAYLOAD_ROUTE, publishState, type RequestRoute, type RetryState, subscribeState } from "./state.ts";
 import { type CompactMethod, type RetainedHistory, retainedHistory, successful } from "./turns.ts";
 
@@ -16,7 +17,7 @@ type TurnSession = RetainedHistory & {
 	lifetime: AbortController;
 	pendingRefresh: boolean;
 	compacting: CompactMethod | false;
-	maintenanceSignal?: AbortSignal;
+	runSignal?: AbortSignal;
 	blocked: boolean;
 	emergencies: number;
 };
@@ -129,7 +130,7 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 			if (recount) {
 				current.lifetime.abort();
 				Object.assign(current, retainedHistory(ctx.sessionManager.getBranch()), {
-					lifetime: new AbortController(), pendingRefresh: false, compacting: false, blocked: false, emergencies: 0,
+					lifetime: new AbortController(), pendingRefresh: false, compacting: false, blocked: false, emergencies: 0, runSignal: undefined,
 				});
 			}
 		}
@@ -140,8 +141,10 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 		return current;
 	}
 
-	function notice(state: TurnSession, message: string, warning = false): void {
-		const details = { sessionId: state.route.sessionId, agentId: state.route.agentId, method: state.compacting };
+	function notice(state: TurnSession, message: string, warning = false, error?: unknown): void {
+		const details = { sessionId: state.route.sessionId, agentId: state.route.agentId, method: state.compacting,
+			...(error === undefined ? {} : { status: AIError.status(error), errorId: AIError.classify(error) || undefined,
+				reason: sanitizedReason(error instanceof Error ? error.message : "Compaction failed") }) };
 		if (warning) {
 			pi.logger.warn(`[cn-llm-helper] ${message}`, details);
 			if (state.ctx.hasUI) state.ctx.ui.notify(message, "warning");
@@ -149,14 +152,13 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 	}
 
 	function cancelled(state: TurnSession, signal: AbortSignal): boolean {
-		return current !== state || signal.aborted || state.maintenanceSignal?.aborted === true;
+		return current !== state || signal.aborted;
 	}
 
 	async function compact(state: TurnSession, emergency: boolean, continueTools: boolean): Promise<void> {
-		if (state.compacting || state.blocked || state.lifetime.signal.aborted) return;
+		if (state.compacting || state.blocked || state.lifetime.signal.aborted || state.runSignal?.aborted) return;
 		const signal = state.lifetime.signal;
 		state.compacting = state.method;
-		state.maintenanceSignal = undefined;
 		update(state);
 		if (emergency) notice(state, "Emergency turn-limit recovery started");
 		try {
@@ -169,11 +171,11 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 				} catch (error) {
 					if (error instanceof CompactionCancelledError || cancelled(state, signal)) return;
 					if (method === "snapcompact") {
-						notice(state, "Snapcompact failed; trying Soft once", true);
+						notice(state, "Snapcompact failed; trying Soft once", true, error);
 						continue;
 					}
 					state.blocked = true;
-					notice(state, "Soft compaction failed; automatic compaction waits for new assistant data", true);
+					notice(state, "Soft compaction failed; automatic compaction waits for new assistant data", true, error);
 					return;
 				}
 				if (cancelled(state, signal)) return;
@@ -186,10 +188,10 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 				}
 				return;
 			}
-		} catch {
+		} catch (error) {
 			if (!cancelled(state, signal)) {
 				state.blocked = true;
-				notice(state, "Compaction recovery could not continue; native recovery remains in control", true);
+				notice(state, "Compaction recovery could not continue; native recovery remains in control", true, error);
 			}
 		} finally {
 			if (current === state && state.lifetime.signal === signal) {
@@ -210,11 +212,15 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 		diagnose(ctx);
 		if (ctx.model?.api !== "openai-responses" || !providers.has(ctx.model.provider)) return;
 		if (typeof event.payload !== "object" || event.payload === null || Array.isArray(event.payload)) return;
-		(event.payload as Record<string, unknown>)[PAYLOAD_ROUTE] = routeFor(ctx);
+		const state = current;
+		const lifetime = state?.lifetime.signal;
+		(event.payload as Record<string, unknown>)[PAYLOAD_ROUTE] = {
+			...routeFor(ctx),
+			...(isTurnModel(ctx.model) && state ? { onRunSignal: (signal: AbortSignal) => {
+				if (current === state && state.lifetime.signal === lifetime) state.runSignal = signal;
+			} } : {}),
+		};
 		return event.payload;
-	});
-	pi.on("session_before_compact", (event) => {
-		if (current?.compacting) current.maintenanceSignal = event.signal;
 	});
 	pi.on("session_compact", (event, ctx) => {
 		const state = activate(ctx);

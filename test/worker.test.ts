@@ -59,7 +59,10 @@ function installClock() {
 			onPayload: async (payload, actualModel, signal) => {
 				const replacement = await options.onPayload?.(payload, actualModel, signal);
 				const body = (replacement ?? payload) as Record<string, unknown>;
-				if (body[PAYLOAD_ROUTE]) routes.push({ route: { ...body[PAYLOAD_ROUTE] as RequestRoute }, providerSessionId: options.sessionId });
+				if (body[PAYLOAD_ROUTE]) {
+					const { sessionId, agentId, kind } = body[PAYLOAD_ROUTE] as RequestRoute;
+					routes.push({ route: { sessionId, agentId, kind }, providerSessionId: options.sessionId });
+				}
 				return body;
 			},
 		}),
@@ -109,7 +112,8 @@ beforeEach(async () => {
 		baseUrl, api: "openai-responses", apiKey: "local-worker-test-only",
 		models: [...definitions, { id: "summary", name: "Untagged summary" },
 			{ id: "turn-child", name: "Worker [Turn100] [Retry]" },
-			{ id: "turn-nested", name: "Nested [tUrN100]" }].map(modelConfig),
+			{ id: "turn-nested", name: "Nested [tUrN100]" },
+			{ id: "turn-tools", name: "Tools [Turn100] [Retry]" }].map(modelConfig),
 	});
 	registry.registerProvider(nativeProvider, {
 		baseUrl, api: "openai-responses", apiKey: "local-worker-test-only",
@@ -145,6 +149,37 @@ afterAll(() => {
 });
 
 describe("native worker mirror and plugin lifecycle", () => {
+	it("does not start maintenance or continuation when a real worker is stopped in its 95th tool batch", async () => {
+		const started = Promise.withResolvers<void>();
+		const unsubscribe = bus.on("cn-test:tool-started", () => started.resolve());
+		serve = ({ body }) => {
+			if (body.model !== "turn-tools") return success("Surviving sibling");
+			const item = { type: "function_call", id: "fc_stop", call_id: "call_stop", name: "wait", arguments: "{}", status: "completed" };
+			return new Response([
+				{ type: "response.created", response: { id: "stop_batch" } },
+				{ type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "" } },
+				{ type: "response.function_call_arguments.delta", output_index: 0, item_id: item.id, delta: "{}" },
+				{ type: "response.output_item.done", output_index: 0, item },
+				{ type: "response.completed", response: { id: "stop_batch", status: "completed", usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+			].map(frame).join(""), { headers: { "content-type": "text/event-stream" } });
+		};
+		const childId = await bridge!.probe.openNative(registry, bus, root, "tool-stop", 1, provider, "turn-tools");
+		await bridge!.probe.openNative(registry, bus, root, "sibling-live", 2, provider, "turn-nested");
+		const run = bridge!.probe.runNative("tool-stop");
+		requests.push(run);
+		await started.promise;
+		await bridge!.probe.abortNative("tool-stop");
+		await run;
+		unsubscribe();
+		const snapshot = await bridge!.probe.nativeSnapshot("tool-stop");
+		expect(snapshot.compactions).toEqual([]);
+		expect(snapshot.continuations).toBe(0);
+		expect(payloads.map(request => request.body.model)).toEqual(["turn-tools"]);
+		await main.focus(childId, "tool-stop");
+		await main.waitStatus(text => text?.includes("Turns 95/100 · Auto-compact at 95") === true);
+		await bridge!.probe.runNative("sibling-live");
+		expect((await bridge!.probe.nativeSnapshot("sibling-live")).answers).toEqual(["Surviving sibling"]);
+	}, 15_000);
 	it("cancels real worker emergency maintenance without a continuation or sibling corruption", async () => {
 		const summarizing = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
@@ -214,6 +249,8 @@ describe("native worker mirror and plugin lifecycle", () => {
 		await main.waitStatus(text => text?.includes("Auto-compact at 95") === true && !text.includes("Turns 12/100"));
 		expect(main.status).toContain("Retries enabled (5 min)");
 		for (const id of ["worker-turn", "nested-turn"]) {
+			await main.focus(id === "worker-turn" ? childId : nestedId, id);
+			await main.waitStatus(text => text?.includes("Auto-compact at 95") === true && !text.includes("Turns 12/100"));
 			const snapshot = await bridge!.probe.nativeSnapshot(id);
 			expect(snapshot.compactions).toEqual(["soft"]);
 			expect(snapshot.failures).toHaveLength(1);

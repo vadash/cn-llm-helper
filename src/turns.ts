@@ -1,3 +1,6 @@
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { assistantTurnProducedOutput } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 
 export type CompactMethod = "snapcompact" | "soft";
@@ -8,8 +11,8 @@ export type RetainedHistory = {
 	compactionId: string | undefined;
 };
 
-export function successful(message: { role: string; stopReason?: string }): boolean {
-	return message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted";
+export function successful(message: AgentMessage): message is AssistantMessage {
+	return message.role === "assistant" && assistantTurnProducedOutput(message);
 }
 
 export function retainedHistory(branch: readonly SessionEntry[]): RetainedHistory {

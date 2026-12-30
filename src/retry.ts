@@ -8,7 +8,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/register-builtins";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { DELAYS, FIRST_OUTPUT_MS, hasRetryTag, hasTurnTag, isRetryModel, isTurnLimitError, isTurnModel, WINDOWS } from "./protection";
+import { DELAYS, FIRST_OUTPUT_MS, hasRetryTag, hasTurnTag, isRetryModel, isTurnLimitError, isTurnModel, sanitizedReason, WINDOWS } from "./protection";
 import { createStatePublisher, PAYLOAD_ROUTE, publishState, type RequestRoute, type RetryState } from "./state";
 
 export interface RetryRuntime {
@@ -28,11 +28,14 @@ const runtime: RetryRuntime = {
 type Log = Pick<ExtensionAPI["logger"], "debug" | "warn" | "error">;
 type Terminal = Extract<AssistantMessageEvent, { type: "done" | "error" }>;
 
-function takeRoute(value: unknown): RequestRoute | undefined {
+async function takeRoute(value: unknown, signal?: AbortSignal): Promise<RequestRoute | undefined> {
 	if (!value || typeof value !== "object") return undefined;
 	const body = value as Record<string, unknown>;
-	const route = body[PAYLOAD_ROUTE] as RequestRoute | undefined;
+	const route = body[PAYLOAD_ROUTE] as (RequestRoute & { onRunSignal?: (signal: AbortSignal) => void | Promise<void> }) | undefined;
 	delete body[PAYLOAD_ROUTE];
+	const onRunSignal = route?.onRunSignal;
+	if (route) delete route.onRunSignal;
+	if (signal) await onRunSignal?.(signal);
 	return route;
 }
 
@@ -60,18 +63,6 @@ export function nativeStream(model: Model, context: Context, options: StreamOpti
 		case "apple-foundation-models": return streamAppleFoundationModels(model as Model<"apple-foundation-models">, context, options);
 		default: throw new Error(`cn-llm-helper: no native adapter for ${model.api}`);
 	}
-}
-
-function sanitizedReason(message?: string): string | undefined {
-	if (!message) return undefined;
-	// Provider diagnostics can quote the prompt, so logs use categories while the native result retains the diagnostic.
-	if (/^Retry (?:requesting|recovered|cancelled)$/.test(message)) return message;
-	if (/^Retry exhausted:/.test(message)) return "Retry exhausted";
-	if (/empty/i.test(message)) return "Empty upstream completion";
-	if (/timeout|timed out|no meaningful output/i.test(message)) return "Upstream output timeout";
-	if (/connection|network|socket|reset/i.test(message)) return "Upstream connection failure";
-	if (/abort|cancel/i.test(message)) return "Request cancelled";
-	return "Upstream request failed";
 }
 
 function message(model: Model, reason: string, partial?: AssistantMessage, aborted = false): AssistantMessage {
@@ -136,7 +127,7 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 				onPayload: async (...args) => {
 					const replacement = await options.onPayload?.(...args);
 					const value = replacement === undefined ? args[0] : replacement;
-					const route = takeRoute(value);
+					const route = await takeRoute(value);
 					if (route && !side) publishState({ route, enabled: false, turnEnabled: false, phase: "enabled" });
 					return value;
 				},
@@ -242,7 +233,8 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 				catch (error) { localFailed = true; localError = error; throw error; }
 			}
 			if (signal?.aborted || lifetime.aborted) throw signal?.reason ?? lifetime.reason;
-			route = takeRoute(replacement) ?? route;
+			try { route = await takeRoute(replacement, turnModel && !side ? caller : undefined) ?? route; }
+			catch (error) { localFailed = true; localError = error; throw error; }
 			if (route && !side) updateState ??= createStatePublisher({ route, enabled: protectedModel, turnEnabled: turnModel, phase: "enabled" });
 			if (!protectedRequest && protectedModel && !side && route) {
 				protectedRequest = true;

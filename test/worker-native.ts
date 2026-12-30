@@ -1,4 +1,5 @@
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { type as schema } from "@oh-my-pi/omptype";
 import type { Model, StreamOptions } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -29,14 +30,25 @@ export interface NativeWorker {
 export async function openNativeWorker(registry: ModelRegistry, bus: EventBus, cwd: string, agentId: string, depth: number, selected: Model): Promise<NativeWorker> {
 	const model = { ...selected, compactionModel: `${selected.provider}/summary`, preferWebsockets: false } as Model;
 	const manager = SessionManager.inMemory(cwd);
-	seedHistory(manager, model, 12);
+	seedHistory(manager, model, model.id === "turn-tools" ? 94 : 12);
 	const runtime = new ExtensionRuntime();
 	const extension = await loadExtensionFromFactory(cnLlmHelper, cwd, bus, runtime, `native-${agentId}`);
 	const runner = new ExtensionRunner([extension], runtime, cwd, manager, registry, undefined, undefined, undefined, undefined,
 		{ kind: "sub", id: agentId, name: "task", depth, parentId: depth > 1 ? "worker-a" : "Main" });
 	const onPayload: NonNullable<StreamOptions["onPayload"]> = (payload, actual, signal) => runner.emitBeforeProviderRequest(payload, actual, signal);
+	const tools: AgentTool[] = model.id === "turn-tools" ? [{
+		name: "wait", label: "Wait", description: "Wait for local cancellation", parameters: schema({}),
+		async execute(_id, _params, signal) {
+			bus.emit("cn-test:tool-started", agentId);
+			const gate = Promise.withResolvers<never>();
+			const abort = () => gate.reject(signal?.reason);
+			if (signal?.aborted) abort();
+			else signal?.addEventListener("abort", abort, { once: true });
+			return gate.promise;
+		},
+	}] : [];
 	const session = new AgentSession({
-		agent: new Agent({ initialState: { model, systemPrompt: ["Local worker turn protection"], tools: [], messages: manager.buildSessionContext().messages },
+		agent: new Agent({ initialState: { model, systemPrompt: ["Local worker turn protection"], tools, messages: manager.buildSessionContext().messages },
 			getApiKey: actual => registry.getApiKey(actual), onPayload }),
 		sessionManager: manager, modelRegistry: registry, extensionRunner: runner, onPayload,
 		settings: Settings.isolated({ "retry.enabled": false, "compaction.enabled": false, "compaction.keepRecentTokens": 1 }),
