@@ -119,7 +119,7 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 		publish({ type: "shutdown", sessionId });
 	}
 
-	function activate(ctx: ExtensionContext, change?: "switch" | "recount" | "fallback"): TurnSession {
+	function activate(ctx: ExtensionContext, change?: "switch" | "recount"): TurnSession {
 		const route = routeFor(ctx);
 		if (current?.route.sessionId !== route.sessionId) release();
 		if (!current || change === "switch" || change === "recount") {
@@ -130,7 +130,6 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 		register(ctx);
 		attachUI(ctx, change === "switch");
 		diagnose(ctx);
-		update(current, change === "fallback" ? "fallback" : "session");
 		return current;
 	}
 
@@ -197,13 +196,13 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 		}
 	}
 
-	pi.on("session_start", (_event, ctx) => { activate(ctx, "switch"); });
-	pi.on("session_switch", (_event, ctx) => { activate(ctx, "switch"); });
-	pi.on("session_clear", (_event, ctx) => { activate(ctx, "recount"); });
-	pi.on("session_branch", (_event, ctx) => { activate(ctx, "recount"); });
-	pi.on("session_tree", (_event, ctx) => { activate(ctx, "recount"); });
-	pi.on("before_agent_start", (_event, ctx) => { activate(ctx); });
-	pi.on("retry_fallback_applied", (_event, ctx) => { activate(ctx, "fallback"); });
+	pi.on("session_start", (_event, ctx) => update(activate(ctx, "switch")));
+	pi.on("session_switch", (_event, ctx) => update(activate(ctx, "switch")));
+	pi.on("session_clear", (_event, ctx) => update(activate(ctx, "recount")));
+	pi.on("session_branch", (_event, ctx) => update(activate(ctx, "recount")));
+	pi.on("session_tree", (_event, ctx) => update(activate(ctx, "recount")));
+	pi.on("before_agent_start", (_event, ctx) => update(activate(ctx)));
+	pi.on("retry_fallback_applied", (_event, ctx) => update(activate(ctx), "fallback"));
 	pi.on("before_provider_request", (event, ctx) => {
 		diagnose(ctx);
 		if (ctx.model?.api !== "openai-responses" || !providers.has(ctx.model.provider)) return;
@@ -219,7 +218,7 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 	});
 	pi.on("session_compact", (event, ctx) => {
 		const state = activate(ctx);
-		if (state.history.compacted(event.compactionEntry)) update(state);
+		if (state.history.compacted(event.compactionEntry) && !state.compacting) update(state);
 	});
 	pi.on("turn_end", (event, ctx) => {
 		const state = activate(ctx);
@@ -234,11 +233,10 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 		}
 	});
 	pi.on("agent_end", (event, ctx) => {
-		const state = activate(ctx);
+		if (event.willContinue || !isTurnModel(ctx.model)) return;
 		const message = event.messages.findLast((candidate): candidate is AssistantMessage => candidate.role === "assistant");
-		if (!message || event.willContinue || !isTurnModel(ctx.model) || !isTurnLimitError(message)
-			|| replayUnsafe(message)) return;
-		void compact(state, "emergency", true);
+		if (!message || !isTurnLimitError(message) || replayUnsafe(message)) return;
+		void compact(activate(ctx), "emergency", true);
 	});
 	pi.on("agent_view_changed", (event, ctx) => {
 		attachUI(ctx);

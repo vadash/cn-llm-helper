@@ -604,8 +604,9 @@ describe("foreground compaction and lazy retained refresh", () => {
 	it("marks manual/native compaction pending and recounts after automatic output; resume recounts normally", async () => {
 		const [model] = models([{ name: "Sol [Turn100] [Retry]" }]);
 		const owner = await session(model!, mainAgent, true, { seed: manager => seedTurns(manager, 12) });
+		const beforeCompaction = owner.statuses.length;
 		await recordCompaction(owner.manager, owner.runner, "remote", owner.manager.getBranch()[8]!.id);
-		expect(owner.status).toBe("Context compacted · waiting for next response · Retries enabled (10 min)");
+		expect(owner.statuses.slice(beforeCompaction)).toEqual(["Context compacted · waiting for next response · Retries enabled (10 min)"]);
 		await complete(owner, assistant("error"));
 		expect(owner.status).toContain("waiting for next response");
 		await complete(owner, assistant("toolUse", 3));

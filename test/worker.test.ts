@@ -275,9 +275,10 @@ describe("native worker mirror and plugin lifecycle", () => {
 		const parent = new AbortController();
 		const pending = request("worker-a", "turn-child", { signal: parent.signal });
 		await main.waitStatus(text => text?.includes("Retry 1 at") === true);
+		const beforeTurn = main.statuses.length;
 		await bridge!.probe.endTurn("worker-a", retainedResponse(find("turn-child"), 0));
 		await main.waitStatus(text => text?.startsWith("Turns 1/100") === true);
-		expect(main.status).toBe("Turns 1/100 · Retry 1 at 14:32 · Retry window ends 14:36");
+		expect(main.statuses.slice(beforeTurn)).toEqual(["Turns 1/100 · Retry 1 at 14:32 · Retry window ends 14:36"]);
 		await bridge!.probe.fallback("worker-a", nativeProvider, "native-summary");
 		await main.waitStatus(text => text === undefined);
 		parent.abort();
