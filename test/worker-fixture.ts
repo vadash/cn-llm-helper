@@ -16,6 +16,8 @@ import type * as ExecutorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import type * as SettingsModule from "@oh-my-pi/pi-coding-agent/config/settings";
 import type * as PluginModule from "../src/index.ts";
 import type * as SupportModule from "./worker-support.ts";
+import type * as NativeWorkerModule from "./worker-native.ts";
+import type { NativeSnapshot, NativeWorker } from "./worker-native.ts";
 
 export interface WorkerTaskResult {
 	aborted?: boolean;
@@ -28,6 +30,10 @@ export interface WorkerProbe {
 	request(agentId: string, provider: string, modelId: string, options: WorkerRequest): Promise<WorkerResult>;
 	fallback(agentId: string, provider: string, modelId: string): Promise<void>;
 	runTask(registry: ModelRegistry, bus: EventBus, cwd: string, agentId: string, provider: string, modelId: string, maxRuntimeMs: number): Promise<WorkerTaskResult>;
+	openNative(registry: ModelRegistry, bus: EventBus, cwd: string, agentId: string, depth: number, provider: string, modelId: string): Promise<string>;
+	runNative(agentId: string): Promise<void>;
+	abortNative(agentId: string): Promise<void>;
+	nativeSnapshot(agentId: string): Promise<NativeSnapshot>;
 	shutdown(): Promise<void>;
 }
 
@@ -53,6 +59,7 @@ const [{ RpcLink }, { authService }, { runtimeThreadService }, { openSession }, 
 ]);
 installWorkerLogPort(port);
 const sessions = new Map<string, { owner: WorkerSession; registry: ModelRegistry }>();
+const nativeSessions = new Map<string, NativeWorker>();
 
 function session(agentId: string) {
 	const entry = sessions.get(agentId);
@@ -67,6 +74,28 @@ function find(registry: ModelRegistry, provider: string, id: string): Model {
 }
 
 const probe: WorkerProbe = {
+	async openNative(registry, bus, cwd, agentId, depth, provider, modelId) {
+		// Load after the resolver is installed so native host modules stay in the worker's source realm.
+		const { openNativeWorker }: typeof NativeWorkerModule = await import("./worker-native.ts");
+		const owner = await openNativeWorker(registry, bus, cwd, agentId, depth, find(registry, provider, modelId));
+		nativeSessions.set(agentId, owner);
+		return owner.snapshot().sessionId;
+	},
+	async runNative(agentId) {
+		const owner = nativeSessions.get(agentId);
+		if (!owner) throw new Error(`Missing native worker ${agentId}`);
+		await owner.run();
+	},
+	async abortNative(agentId) {
+		const owner = nativeSessions.get(agentId);
+		if (!owner) throw new Error(`Missing native worker ${agentId}`);
+		await owner.session.abort();
+	},
+	async nativeSnapshot(agentId) {
+		const owner = nativeSessions.get(agentId);
+		if (!owner) throw new Error(`Missing native worker ${agentId}`);
+		return owner.snapshot();
+	},
 	async open(registry, bus, cwd, agentId, depth, provider, modelId) {
 		const owner = await openSession(registry, bus, cwd, {
 			kind: "sub", id: agentId, name: "task", depth, parentId: depth > 1 ? "worker-a" : "Main",
@@ -107,6 +136,8 @@ const probe: WorkerProbe = {
 		return { aborted: result.aborted, abortReason: result.abortReason, exitCode: result.exitCode };
 	},
 	async shutdown() {
+		for (const owner of nativeSessions.values()) await owner.session.dispose();
+		nativeSessions.clear();
 		for (const { owner } of sessions.values()) await owner.close();
 		sessions.clear();
 	},

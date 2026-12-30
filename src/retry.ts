@@ -8,11 +8,8 @@ import {
 } from "@oh-my-pi/pi-ai/providers/register-builtins";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { DELAYS, FIRST_OUTPUT_MS, hasRetryTag, hasTurnTag, isRetryModel, isTurnLimitError, isTurnModel, WINDOWS } from "./protection";
 import { createStatePublisher, PAYLOAD_ROUTE, publishState, type RequestRoute, type RetryState } from "./state";
-
-const FIRST_OUTPUT_MS = 180_000;
-export const WINDOWS = { main: 600_000, sub: 300_000 } as const;
-const DELAYS = [10_000, 20_000, 30_000, 60_000, 120_000];
 
 export interface RetryRuntime {
 	now(): number;
@@ -30,14 +27,6 @@ const runtime: RetryRuntime = {
 
 type Log = Pick<ExtensionAPI["logger"], "debug" | "warn" | "error">;
 type Terminal = Extract<AssistantMessageEvent, { type: "done" | "error" }>;
-
-export function hasRetryTag(model: Pick<Model, "name">): boolean {
-	return /\[retry\]/i.test(model.name);
-}
-
-export function isRetryModel(model: Pick<Model, "name" | "api"> | undefined): boolean {
-	return model?.api === "openai-responses" && hasRetryTag(model);
-}
 
 function takeRoute(value: unknown): RequestRoute | undefined {
 	if (!value || typeof value !== "object") return undefined;
@@ -139,15 +128,16 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 		const side = options.parentSessionId !== undefined || options.forkEffortControls === true
 			|| options.anthropicCompaction !== undefined || options.codexCompaction !== undefined;
 		const protectedModel = isRetryModel(model);
+		const turnModel = isTurnModel(model);
 		if (model.api !== "openai-responses") {
-			if (hasRetryTag(model)) log.warn("cn-llm-helper: [Retry] requires openai-responses", { api: model.api });
+			if (hasRetryTag(model) || hasTurnTag(model)) log.warn("cn-llm-helper: protection tags require openai-responses", { api: model.api });
 			return nativeStream(model, context, {
 				...options,
 				onPayload: async (...args) => {
 					const replacement = await options.onPayload?.(...args);
 					const value = replacement === undefined ? args[0] : replacement;
 					const route = takeRoute(value);
-					if (route && !side) publishState({ route, enabled: false, phase: "enabled" });
+					if (route && !side) publishState({ route, enabled: false, turnEnabled: false, phase: "enabled" });
 					return value;
 				},
 			});
@@ -189,9 +179,10 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 		let upstreamStarted = false;
 		let attemptAbort: AbortController | undefined;
 		let nativeRetry: ProviderRetry | undefined;
+		let nativeTurnLimit: ProviderRetry | undefined;
 
 		const normal = () => {
-			if (route && !side) updateState?.({ route, enabled: protectedRequest, phase: "enabled" });
+			if (route && !side) updateState?.({ route, enabled: protectedRequest, turnEnabled: turnModel, phase: "enabled" });
 		};
 		const diagnostic = (level: keyof Log, action: string, failure?: AssistantMessage, extra: Record<string, unknown> = {}) => {
 			log[level](`cn-llm-helper: ${action}`, {
@@ -231,12 +222,12 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 			const local = baseDelay + (time.random() * 2 - 1) * (baseDelay * 0.2);
 			const delay = Math.max(local, serverWait(headers, time.now()));
 			const nextRetryAt = time.now() + delay;
-			updateState?.({ route: route!, enabled: true, phase: "waiting", attempt: failures, nextRetryAt, deadline });
+			updateState?.({ route: route!, enabled: true, turnEnabled: turnModel, phase: "waiting", attempt: failures, nextRetryAt, deadline });
 			diagnostic("warn", "waiting", failure, { nextRetryAt });
 			report(failure.errorMessage ?? "Upstream failure", delay, failure);
 			await sleep(Math.min(delay, Math.max(0, deadline! - time.now())), signal);
 			if (time.now() >= deadline!) { deadlineAbort.abort(expired); throw expired; }
-			updateState?.({ route: route!, enabled: true, phase: "requesting", attempt: failures, deadline });
+			updateState?.({ route: route!, enabled: true, turnEnabled: turnModel, phase: "requesting", attempt: failures, deadline });
 			diagnostic("debug", "requesting", failure);
 			report("Retry requesting", 0, failure);
 		};
@@ -252,7 +243,7 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 			}
 			if (signal?.aborted || lifetime.aborted) throw signal?.reason ?? lifetime.reason;
 			route = takeRoute(replacement) ?? route;
-			if (route && !side) updateState ??= createStatePublisher({ route, enabled: protectedModel, phase: "enabled" });
+			if (route && !side) updateState ??= createStatePublisher({ route, enabled: protectedModel, turnEnabled: turnModel, phase: "enabled" });
 			if (!protectedRequest && protectedModel && !side && route) {
 				protectedRequest = true;
 				preparedPayload = replacement;
@@ -265,13 +256,45 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 			else upstreamStarted = true;
 			return replacement;
 		};
+		const canInterceptTurnLimit = () => turnModel && !side && route !== undefined && !localFailed && !committed && !lifetime.aborted;
 		const base: StreamOptions = {
 			...options, onPayload: payload,
+			...(turnModel && !protectedModel && !side ? {
+				fetch: (async (input, init) => {
+					const response = await (options.fetch ?? fetch)(input, init);
+					if (!response.ok && canInterceptTurnLimit()) {
+						const diagnostic = await abortable(response.clone().text(), lifetime);
+						if (isTurnLimitError(message(model, diagnostic))) {
+							const headers = new Headers(response.headers);
+							// Native transport retries run before lifecycle recovery. Preserve the rejection while vetoing only its replay.
+							headers.set("x-should-retry", "false");
+							return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+						}
+					}
+					return response;
+				}) as NonNullable<StreamOptions["fetch"]>,
+			} : {}),
+			onResponse: async (...args) => {
+				try { await options.onResponse?.(...args); }
+				catch (error) { localFailed = true; localError = error; throw error; }
+			},
 			onProviderRetry: (retry, selected) => {
-				if (!localFailed) options.onProviderRetry?.(retry, selected);
+				if (localFailed) return;
+				if (canInterceptTurnLimit() && isTurnLimitError(message(model, retry.reason ?? ""))) {
+					nativeTurnLimit = retry;
+					return;
+				}
+				options.onProviderRetry?.(retry, selected);
 			},
 			providerRetryWait: async (delay, signal) => {
 				if (localFailed) throw localError;
+				if (nativeTurnLimit && canInterceptTurnLimit()) {
+					const failure = nativeTurnLimit;
+					nativeTurnLimit = undefined;
+					throw failure.status === undefined
+						? new AIError.ProviderResponseError(failure.reason!, { provider: model.provider, kind: "output" })
+						: new AIError.ProviderHttpError(failure.reason!, failure.status);
+				}
 				if (options.providerRetryWait) await options.providerRetryWait(delay, signal);
 				else await sleep(delay, signal ?? lifetime);
 			},
@@ -300,10 +323,6 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 					throw error;
 				}
 			}) as NonNullable<StreamOptions["fetch"]>,
-			onResponse: async (...args) => {
-				try { await options.onResponse?.(...args); }
-				catch (error) { localFailed = true; localError = error; throw error; }
-			},
 			onProviderRetry: retry => {
 				if (localFailed) return;
 				nativeRetry = retry;
@@ -355,6 +374,7 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 					if (discovery) {
 						const result = discovery.type === "done" ? discovery.message : discovery.error;
 						if (localFailed) internalFailure(result);
+						if (canInterceptTurnLimit() && isTurnLimitError(result)) diagnostic("warn", "turn limit rejected", result);
 						finish(result);
 					} else throw new Error("Native stream ended without a result");
 					return;
@@ -385,6 +405,11 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 					if (localFailed || committed || !upstreamStarted || result.stopReason === "aborted" || (!empty && terminal.type === "done")) {
 						if (localFailed) internalFailure(result);
 						if (failures && terminal.type === "done" && !empty) { diagnostic("debug", "recovered"); report("Retry recovered", 0); }
+						finish(result);
+						return;
+					}
+					if (turnModel && isTurnLimitError(result)) {
+						diagnostic("warn", "turn limit rejected", result);
 						finish(result);
 						return;
 					}

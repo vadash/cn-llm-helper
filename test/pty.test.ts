@@ -5,7 +5,7 @@ import { KittyTerminal, loadModuleSync } from "kitty-vt-wasm";
 
 const wasm = loadModuleSync(Bun.resolveSync("kitty-vt-wasm/kitty-vt.wasm", import.meta.dir));
 
-test("native ConPTY renders focused retry state, clears unknown/plain views and honors hidden status", async () => {
+test("native ConPTY renders combined focused protections, compaction and lazy refresh with native visibility", async () => {
   const terminal = KittyTerminal.createSync({ columns: 160, rows: 40, scrollback: 100, wasm, onEvent() {} });
   const pty = new PtySession();
   let changed = Promise.withResolvers<void>();
@@ -16,7 +16,7 @@ test("native ConPTY renders focused retry state, clears unknown/plain views and 
     args: ["--preload", path.join(import.meta.dir, "host-resolver.ts"), path.join(import.meta.dir, "pty-fixture.ts")],
     cwd: path.resolve(import.meta.dir, ".."),
     env: { ...process.env, TERM: "xterm-256color", PI_TEST_RUNTIME: "", NO_COLOR: "1" },
-    cols: 160, rows: 40, timeoutMs: 20_000,
+    cols: 160, rows: 40, timeoutMs: 30_000,
   }, (error, chunk) => {
     if (error) changed.reject(error);
     else { raw += chunk; terminal.write(chunk); changed.resolve(); }
@@ -36,26 +36,34 @@ test("native ConPTY renders focused retry state, clears unknown/plain views and 
   }
   const returnToMain = async () => {
     pty.write("\x1b");
-    await waitFor(text => text.includes("Retries enabled · 10 min limit"));
+    await waitFor(text => text.includes("Turns 24/100 · Auto-compact at 95 · Retries enabled (10 min)"));
   };
   const snapshots: string[] = [];
   const capture = (label: string) => {
-    const status = screen().split("\n").find(row => /Retries enabled|Retry \d/.test(row));
-    snapshots.push(`${label}: ${status?.trim() ?? "(retry status hidden)"}`);
+    const status = screen().split("\n").find(row => /Turns \d|Retries enabled|Retry \d|Context compacted/.test(row));
+    snapshots.push(`${label}: ${status?.trim() ?? "(protection status hidden)"}`);
   };
   try {
-    await waitFor(text => text.includes("Retries enabled · 10 min limit"));
+    await waitFor(text => text.includes("Turns 24/100 · Auto-compact at 95 · Retries enabled (10 min)"));
     capture("main");
     pty.write("/cn-focus-childa\r");
-    await waitFor(text => text.includes("Retries enabled · 5 min limit"));
+    await waitFor(text => text.includes("Turns 24/100 · Auto-compact at 95 · Retries enabled (5 min)"));
     capture("child-a");
     await returnToMain();
     pty.write("/cn-focus-childb\r");
-    await waitFor(text => text.includes("ChildB") && !/Retries enabled|Retry \d/.test(text));
+    await waitFor(text => text.includes("ChildB") && !/Turns \d|Retries enabled|Retry \d|Context compacted/.test(text));
     capture("child-b");
     await returnToMain();
+    pty.write("/cn-focus-retrychild\r");
+    await waitFor(text => text.includes("Retries enabled · 5 min limit") && !/Turns \d/.test(text));
+    capture("retry-only");
+    await returnToMain();
+    pty.write("/cn-focus-turnchild\r");
+    await waitFor(text => text.includes("Turns 24/100 · Auto-compact at 95") && !text.includes("Retries enabled"));
+    capture("turn-only");
+    await returnToMain();
     pty.write("/cn-focus-unknown\r");
-    await waitFor(text => text.includes("Unknown") && !/Retries enabled|Retry \d/.test(text));
+    await waitFor(text => text.includes("Unknown") && !/Turns \d|Retries enabled|Retry \d|Context compacted/.test(text));
     capture("unknown");
     await returnToMain();
     capture("main-return");
@@ -68,11 +76,30 @@ test("native ConPTY renders focused retry state, clears unknown/plain views and 
     capture("requesting");
     await returnToMain();
     pty.write("/cn-cancel\r");
-    await waitFor(text => text.includes("Retries enabled · 5 min limit"));
+    await waitFor(text => text.includes("Turns 24/100 · Auto-compact at 95 · Retries enabled (5 min)"));
     capture("cancelled");
     await returnToMain();
+    pty.write("/cn-compact\r");
+    await waitFor(text => text.includes("Turns 95/100 · Compacting with Soft"));
+    capture("compacting");
+    await returnToMain();
+    pty.write("/cn-focus-childa\r");
+    await waitFor(text => text.includes("Compacting with Soft"));
+    await returnToMain();
+    pty.write("/cn-compact-release\r");
+    await waitFor(text => text.includes("Context compacted · waiting for next response") && text.includes("Retries enabled (5 min)"));
+    capture("pending-refresh");
+    await returnToMain();
+    pty.write("/cn-refresh\r");
+    await waitFor(text => /Turns \d+\/100 · Auto-compact at 95 · Retries enabled \(5 min\)/.test(text) && !text.includes("Context compacted") && !text.includes("Turns 24/100"));
+    capture("refreshed");
+    await returnToMain();
+    pty.write("/cn-compact-fail\r");
+    await waitFor(text => text.includes("Turns 95/100 · Auto-compact at 95 · Retries enabled (5 min)"));
+    capture("compaction-failed");
+    await returnToMain();
     pty.write("/cn-hidden\r");
-    await waitFor(text => !/Retries enabled|Retry \d/.test(text) && !text.includes("/cn-hidden"));
+    await waitFor(text => !/Turns \d|Retries enabled|Retry \d|Context compacted/.test(text) && !text.includes("/cn-hidden"));
     capture("native-hidden-setting");
     pty.write("/cn-done\r");
     const result = await done;
@@ -83,4 +110,4 @@ test("native ConPTY renders focused retry state, clears unknown/plain views and 
     await done;
     terminal.dispose();
   }
-}, 25_000);
+}, 35_000);

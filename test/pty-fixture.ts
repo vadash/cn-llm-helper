@@ -2,13 +2,15 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
+import { streamSimple, type StreamOptions } from "@oh-my-pi/pi-ai";
 import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import type { ExtensionActions, ExtensionAgentIdentity } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type { ExtensionAgentIdentity } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -18,46 +20,49 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import cnLlmHelper from "../src/index";
 import { createRetryStream } from "../src/retry";
 import { Clock } from "./clock";
-import { context, http, silent, Upstream } from "./upstream";
+import { context, http, silent, success, Upstream } from "./upstream";
+import { seedHistory } from "./history";
 
 const root = mkdtempSync(path.join(tmpdir(), "cn-helper-pty-"));
 process.env.PI_CODING_AGENT_DIR = path.join(root, "agent");
 await Settings.init({ inMemory: true, cwd: root });
 initTheme();
-const settings = Settings.isolated({ "startup.quiet": true, "compaction.enabled": false, "git.enabled": false });
+const settings = Settings.isolated({ "startup.quiet": true, "compaction.enabled": false, "compaction.keepRecentTokens": 1, "git.enabled": false });
 const auth = await AuthStorage.create(path.join(root, "auth.db"));
+auth.keys.setRuntime("pty-local", "local-only");
 const registry = new ModelRegistry(auth, path.join(root, "models.yml"), { ignoreLocalModelConfig: true });
 registry.registerProvider("pty-local", {
   api: "openai-responses", baseUrl: "http://127.0.0.1:1/v1", apiKey: "local-only",
-  models: ["Protected [Retry]", "Plain"].map((name, index) => ({
-    id: `model-${index}`, name, reasoning: false, input: ["text"], contextWindow: 8192, maxTokens: 256,
+  models: ["Protected [Retry] [Turn100]", "Plain", "Retry [Retry]", "Turn [Turn100]", "Untagged summary"].map((name, index) => ({
+    id: `model-${index}`, name, reasoning: false, input: ["text"], contextWindow: 128_000, maxTokens: index === 4 ? 8192 : 256,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   })),
 });
-const tagged = registry.find("pty-local", "model-0")!;
+const tagged = { ...registry.find("pty-local", "model-0")!, compactionModel: "pty-local/model-4" };
 const plain = registry.find("pty-local", "model-1")!;
+const retryOnly = registry.find("pty-local", "model-2")!;
+const turnOnly = { ...registry.find("pty-local", "model-3")!, compactionModel: "pty-local/model-4" };
 const sessions: AgentSession[] = [];
+const sessionsById = new Map<string, AgentSession>();
 const clock = new Clock(new Date(2026, 0, 1, 14, 31, 50).getTime());
 const active = new AbortController();
 let mode: InteractiveMode;
 let retryDone: Promise<unknown> | undefined;
-
-const actions: ExtensionActions = {
-  sendMessage() {}, async sendUserMessage() {}, appendEntry() {}, setLabel() {},
-  getActiveTools: () => [], getAllTools: () => [], async setActiveTools() {}, getCommands: () => [],
-  setModel: async () => false, getThinkingLevel: () => undefined, setThinkingLevel() {},
-  getSessionName: () => undefined, async setSessionName() {},
-};
+let compactDone: Promise<unknown> | undefined;
+let releaseSummary: (() => void) | undefined;
+let summaryGate: Promise<void> | undefined;
+let summaryFailure = false;
 
 async function makeSession(id: string, child: boolean, taggedModel = true, withPlugin = true) {
-  const model = taggedModel ? tagged : plain;
+  const model = id === "RetryChild" ? retryOnly : id === "TurnChild" ? turnOnly : taggedModel ? tagged : plain;
   const manager = SessionManager.inMemory(root);
+  seedHistory(manager, model, 24);
   const runtime = new ExtensionRuntime();
   const events = new EventBus();
   const extension = await loadExtensionFromFactory(pi => {
     if (withPlugin) cnLlmHelper(pi);
     if (child) return;
-    for (const target of ["ChildA", "ChildB", "Unknown"]) {
+    for (const target of ["ChildA", "ChildB", "RetryChild", "TurnChild", "Unknown"]) {
       pi.registerCommand(`cn-focus-${target.toLowerCase()}`, {
         description: "Focus a local test session", handler: async () => { await mode.focusAgentSession(target); },
       });
@@ -87,9 +92,54 @@ async function makeSession(id: string, child: boolean, taggedModel = true, withP
       await retryDone;
       await mode.focusAgentSession("ChildA");
     } });
+    pi.registerCommand("cn-compact", { description: "Start native Soft compaction", handler: async () => {
+      const target = sessionsById.get("ChildA")!;
+      const gate = Promise.withResolvers<void>();
+      releaseSummary = gate.resolve;
+      summaryGate = gate.promise;
+      const completed = Promise.withResolvers<void>();
+      const unsubscribe = target.subscribe(event => {
+        if (event.type === "manual_compaction_end" && event.result) { unsubscribe(); completed.resolve(); }
+      });
+      compactDone = completed.promise;
+      seedHistory(target.sessionManager, target.model!, 71);
+      const last = target.sessionManager.getBranch().findLast(entry => entry.type === "message" && entry.message.role === "assistant");
+      if (!last || last.type !== "message" || last.message.role !== "assistant") throw new Error("Missing retained response");
+      await target.extensionRunner!.emit({ type: "turn_end", turnIndex: 0, message: last.message, toolResults: [] });
+      await mode.focusAgentSession("ChildA");
+    } });
+    pi.registerCommand("cn-compact-release", { description: "Complete native compaction", handler: async () => {
+      releaseSummary?.();
+      await compactDone;
+      summaryGate = undefined;
+      await mode.focusAgentSession("ChildA");
+    } });
+    pi.registerCommand("cn-compact-fail", { description: "Reject a native summary", handler: async () => {
+      const target = sessionsById.get("ChildA")!;
+      summaryFailure = true;
+      const count = target.sessionManager.buildSessionContext().messages.filter(message => message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted").length;
+      seedHistory(target.sessionManager, target.model!, 95 - count);
+      const failed = Promise.withResolvers<void>();
+      const unsubscribe = target.subscribe(event => {
+        if (event.type === "manual_compaction_end" && event.errorMessage?.includes("Local summary rejected")) { unsubscribe(); failed.resolve(); }
+      });
+      const last = target.sessionManager.getBranch().findLast(entry => entry.type === "message" && entry.message.role === "assistant");
+      if (!last || last.type !== "message" || last.message.role !== "assistant") throw new Error("Missing retained response");
+      await target.extensionRunner!.emit({ type: "turn_end", turnIndex: 1, message: last.message, toolResults: [] });
+      await failed.promise;
+      await mode.focusAgentSession("ChildA");
+    } });
+    pi.registerCommand("cn-refresh", { description: "Run the next successful response", handler: async () => {
+      const target = sessionsById.get("ChildA")!;
+      await target.prompt("Continue locally");
+      await target.waitForIdle();
+      await mode.focusAgentSession("ChildA");
+    } });
     pi.registerCommand("cn-done", { description: "Close local test terminal", handler: async () => {
       active.abort();
+      releaseSummary?.();
       await retryDone;
+      await compactDone;
       mode.stop();
       await mode.shell.stop();
       for (const session of sessions) await session.dispose();
@@ -100,19 +150,28 @@ async function makeSession(id: string, child: boolean, taggedModel = true, withP
   }, root, events, runtime, `pty-${id}`);
   const identity: ExtensionAgentIdentity = { kind: child ? "sub" : "main", id, name: child ? "task" : "main", depth: child ? 1 : 0 };
   const runner = new ExtensionRunner([extension], runtime, root, manager, registry, undefined, undefined, undefined, undefined, identity);
+  const onPayload: NonNullable<StreamOptions["onPayload"]> = (payload, actual, signal) => runner.emitBeforeProviderRequest(payload, actual, signal);
+  const responses = new Upstream(clock, [], success("Refreshed child answer"));
   const session = new AgentSession({
-    agent: new Agent({ initialState: { model, systemPrompt: ["Local terminal proof"], messages: [], tools: [] } }),
-    sessionManager: manager, settings, modelRegistry: registry, extensionRunner: runner,
+    agent: new Agent({ initialState: { model, systemPrompt: ["Local terminal proof"], messages: manager.buildSessionContext().messages, tools: [] },
+      getApiKey: () => "local-only", onPayload,
+      streamFn: (actual, context, options) => streamSimple(actual, context, { ...options, fetch: responses.fetch }) }),
+    sessionManager: manager, settings, modelRegistry: registry, extensionRunner: runner, onPayload,
+    sideStreamFn: (actual, context, options) => streamSimple(actual, context, { ...options, parentSessionId: manager.getSessionId(),
+      fetch: async () => {
+        await summaryGate;
+        if (summaryFailure) return Response.json({ error: { message: "Local summary rejected" } }, { status: 400 });
+        return success("Local retained summary")({ at: 0, body: {}, headers: new Headers(), signal: options?.signal ?? new AbortController().signal });
+      } }),
     agentKind: child ? "sub" : "main", agentId: id,
   });
   sessions.push(session);
+  sessionsById.set(id, session);
   if (child) {
-    runner.initialize(actions, {
-      getModel: () => model, isIdle: () => true, abort() {}, hasPendingMessages: () => false, shutdown() {},
-      getContextUsage: () => undefined, compact: async () => {}, getSystemPrompt: () => [],
-      getSkills: () => [], setSkillHidden: async () => {},
+    await initializeExtensions(session, {
+      reportSendError: (_action, error) => { throw error; },
+      reportRuntimeError: error => { throw new Error(error.error); },
     });
-    await runner.emit({ type: "session_start" });
     AgentRegistry.global().register({ id, displayName: id, kind: "sub", parentId: "Main", status: "idle", session });
   }
   return session;
@@ -121,6 +180,8 @@ async function makeSession(id: string, child: boolean, taggedModel = true, withP
 const main = await makeSession("Main", false);
 await makeSession("ChildA", true);
 await makeSession("ChildB", true, false);
+await makeSession("RetryChild", true);
+await makeSession("TurnChild", true);
 await makeSession("Unknown", true, true, false);
 mode = new InteractiveMode(main, "test");
 await mode.init({ suppressWelcomeIntro: true });

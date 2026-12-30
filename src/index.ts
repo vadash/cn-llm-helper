@@ -1,22 +1,38 @@
 import { isMainThread } from "node:worker_threads";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import { createRetryStream, hasRetryTag, isRetryModel, WINDOWS } from "./retry.ts";
+import { createRetryStream } from "./retry.ts";
+import { EMERGENCY_LIMIT, hasRetryTag, hasTurnTag, isRetryModel, isTurnLimitError, isTurnModel, TURN_THRESHOLD, WINDOWS } from "./protection.ts";
 import { forgetState, getState, PAYLOAD_ROUTE, publishState, type RequestRoute, type RetryState, subscribeState } from "./state.ts";
+import { type CompactMethod, type RetainedHistory, retainedHistory, successful } from "./turns.ts";
 
 const STATUS_KEY = "cn-llm-helper";
 const STATE_CHANNEL = "cn-llm-helper:state";
 
+type TurnSession = RetainedHistory & {
+	ctx: ExtensionContext;
+	route: RequestRoute;
+	lifetime: AbortController;
+	pendingRefresh: boolean;
+	compacting: CompactMethod | false;
+	maintenanceSignal?: AbortSignal;
+	blocked: boolean;
+	emergencies: number;
+};
+
 function routeFor(ctx: ExtensionContext): RequestRoute {
-	return {
-		sessionId: ctx.sessionManager.getSessionId(),
-		agentId: ctx.agent.id,
-		kind: ctx.agent.kind,
-	};
+	return { sessionId: ctx.sessionManager.getSessionId(), agentId: ctx.agent.id, kind: ctx.agent.kind };
 }
 
 function clockTime(timestamp: number): string {
 	const date = new Date(timestamp);
 	return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+}
+
+function replayUnsafe(message: AssistantMessage): boolean {
+	return message.content.some(part => part.type === "text" ? part.text.length > 0
+		: part.type === "thinking" ? part.thinking.length > 0 : true);
 }
 
 export default function cnLlmHelper(pi: ExtensionAPI): void {
@@ -25,24 +41,30 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 	const stream = createRetryStream(pi.logger);
 	let mainContext: ExtensionContext | undefined;
 	let viewedSessionId: string | undefined;
-	let sessionId: string | undefined;
+	let current: TurnSession | undefined;
 	let unsubscribe: (() => void) | undefined;
 	let unsubscribeBus: (() => void) | undefined;
 
 	function render(): void {
 		if (!mainContext) return;
 		const state = viewedSessionId ? getState(viewedSessionId) : undefined;
-		let text: string | undefined;
-		if (state?.enabled) {
-			if (state.phase === "waiting" && state.nextRetryAt !== undefined && state.deadline !== undefined) {
-				text = `Retry ${state.attempt} at ${clockTime(state.nextRetryAt)} · Retry window ends ${clockTime(state.deadline)}`;
-			} else if (state.phase === "requesting" && state.deadline !== undefined) {
-				text = `Retry ${state.attempt} requesting · Retry window ends ${clockTime(state.deadline)}`;
-			} else {
-				text = `Retries enabled · ${WINDOWS[state.route.kind] / 60_000} min limit`;
-			}
+		const fields: string[] = [];
+		if (state?.turnEnabled) {
+			if (state.pendingRefresh && !state.compacting) fields.push("Context compacted · waiting for next response");
+			else if (state.turns !== undefined) fields.push(`Turns ${state.turns}/100`);
+			if (state.compacting) fields.push(`Compacting with ${state.compacting === "snapcompact" ? "Snapcompact" : "Soft"}`);
 		}
-		mainContext.ui.setStatus(STATUS_KEY, text);
+		if (state?.enabled && !state.compacting) {
+			if (state.phase === "waiting" && state.nextRetryAt !== undefined && state.deadline !== undefined) {
+				fields.push(`Retry ${state.attempt} at ${clockTime(state.nextRetryAt)} · Retry window ends ${clockTime(state.deadline)}`);
+			} else if (state.phase === "requesting" && state.deadline !== undefined) {
+				fields.push(`Retry ${state.attempt} requesting · Retry window ends ${clockTime(state.deadline)}`);
+			} else if (state.turnEnabled) {
+				if (!state.pendingRefresh) fields.push(`Auto-compact at ${TURN_THRESHOLD}`);
+				fields.push(`Retries enabled (${WINDOWS[state.route.kind] / 60_000} min)`);
+			} else fields.push(`Retries enabled · ${WINDOWS[state.route.kind] / 60_000} min limit`);
+		} else if (state?.turnEnabled && !state.compacting && !state.pendingRefresh) fields.push(`Auto-compact at ${TURN_THRESHOLD}`);
+		mainContext.ui.setStatus(STATUS_KEY, fields.length ? fields.join(" · ") : undefined);
 	}
 
 	function attachUI(ctx: ExtensionContext, resetView = false): void {
@@ -59,60 +81,177 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 
 	function diagnose(ctx: ExtensionContext): void {
 		const model = ctx.model;
-		if (!model || !hasRetryTag(model) || isRetryModel(model)) return;
+		if (!model || (!hasRetryTag(model) && !hasTurnTag(model)) || model.api === "openai-responses") return;
 		const key = `${model.provider}:${model.id}:${model.api}`;
 		if (unsupported.has(key)) return;
 		unsupported.add(key);
-		pi.logger.warn("[cn-llm-helper] [Retry] requires openai-responses; unsupported transport stays native", {
-			api: model.api,
-		});
+		pi.logger.warn("[cn-llm-helper] Protected tags require openai-responses; unsupported transport stays native", { api: model.api });
 	}
 
 	function register(ctx: ExtensionContext): void {
 		for (const model of ctx.modelRegistry.getAll()) {
-			if (!isRetryModel(model) || providers.has(model.provider)) continue;
+			if ((!isRetryModel(model) && !isTurnModel(model)) || providers.has(model.provider)) continue;
 			providers.add(model.provider);
 			// Worker registries mirror main hooks; a local closure cannot cross their request bridge.
 			if (isMainThread) pi.registerProvider(model.provider, { stream });
 		}
 	}
 
-	function release(): void {
-		if (sessionId === undefined) return;
-		forgetState(sessionId);
-		if (!isMainThread) pi.events.emit(STATE_CHANNEL, { sessionId });
-		sessionId = undefined;
+	function update(state: TurnSession): void {
+		if (current !== state) return;
+		const prior = getState(state.route.sessionId);
+		const value: RetryState = {
+			...prior, route: state.route, enabled: isRetryModel(state.ctx.model), phase: prior?.phase ?? "enabled",
+			turnEnabled: isTurnModel(state.ctx.model), turns: state.turns,
+			pendingRefresh: state.pendingRefresh, compacting: state.compacting,
+		};
+		publishState(value);
+		if (!isMainThread) pi.events.emit(STATE_CHANNEL, value);
 	}
 
-	function activate(ctx: ExtensionContext, resetView = false): void {
+	function release(): void {
+		if (!current) return;
+		current.lifetime.abort();
+		const sessionId = current.route.sessionId;
+		current = undefined;
+		forgetState(sessionId);
+		if (!isMainThread) pi.events.emit(STATE_CHANNEL, { sessionId });
+	}
+
+	function activate(ctx: ExtensionContext, resetView = false, recount = false): TurnSession {
 		const route = routeFor(ctx);
-		if (sessionId !== route.sessionId) {
-			release();
-			sessionId = route.sessionId;
+		if (current?.route.sessionId !== route.sessionId) release();
+		if (!current) {
+			current = { ...retainedHistory(ctx.sessionManager.getBranch()), ctx, route,
+				lifetime: new AbortController(), pendingRefresh: false, compacting: false, blocked: false, emergencies: 0 };
+		} else {
+			current.ctx = ctx;
+			if (recount) {
+				current.lifetime.abort();
+				Object.assign(current, retainedHistory(ctx.sessionManager.getBranch()), {
+					lifetime: new AbortController(), pendingRefresh: false, compacting: false, blocked: false, emergencies: 0,
+				});
+			}
 		}
 		register(ctx);
 		attachUI(ctx, resetView);
 		diagnose(ctx);
-		const state: RetryState = {
-			route,
-			enabled: isRetryModel(ctx.model),
-			phase: "enabled",
-		};
-		if (isMainThread) publishState(state);
-		else pi.events.emit(STATE_CHANNEL, state);
+		update(current);
+		return current;
 	}
 
-	pi.on("session_start", (_event, ctx) => activate(ctx, true));
-	pi.on("session_switch", (_event, ctx) => activate(ctx, true));
-	pi.on("session_clear", (_event, ctx) => activate(ctx));
-	pi.on("before_agent_start", (_event, ctx) => activate(ctx));
-	pi.on("retry_fallback_applied", (_event, ctx) => activate(ctx));
+	function notice(state: TurnSession, message: string, warning = false): void {
+		const details = { sessionId: state.route.sessionId, agentId: state.route.agentId, method: state.compacting };
+		if (warning) {
+			pi.logger.warn(`[cn-llm-helper] ${message}`, details);
+			if (state.ctx.hasUI) state.ctx.ui.notify(message, "warning");
+		} else pi.logger.debug(`[cn-llm-helper] ${message}`, details);
+	}
+
+	function cancelled(state: TurnSession, signal: AbortSignal): boolean {
+		return current !== state || signal.aborted || state.maintenanceSignal?.aborted === true;
+	}
+
+	async function compact(state: TurnSession, emergency: boolean, continueTools: boolean): Promise<void> {
+		if (state.compacting || state.blocked || state.lifetime.signal.aborted) return;
+		const signal = state.lifetime.signal;
+		state.compacting = state.method;
+		state.maintenanceSignal = undefined;
+		update(state);
+		if (emergency) notice(state, "Emergency turn-limit recovery started");
+		try {
+			for (const method of state.method === "snapcompact" ? ["snapcompact", "soft"] as const : ["soft"] as const) {
+				state.compacting = method;
+				update(state);
+				notice(state, `Compaction started with ${method === "snapcompact" ? "Snapcompact" : "Soft"}`);
+				try {
+					await state.ctx.compact({ mode: method, suppressContinuation: true, signal });
+				} catch (error) {
+					if (error instanceof CompactionCancelledError || cancelled(state, signal)) return;
+					if (method === "snapcompact") {
+						notice(state, "Snapcompact failed; trying Soft once", true);
+						continue;
+					}
+					state.blocked = true;
+					notice(state, "Soft compaction failed; automatic compaction waits for new assistant data", true);
+					return;
+				}
+				if (cancelled(state, signal)) return;
+				state.pendingRefresh = true;
+				state.blocked = false;
+				notice(state, "Context compacted; waiting for next response");
+				if (continueTools && !state.ctx.hasPendingMessages() && !cancelled(state, signal)) {
+					pi.sendMessage({ customType: "cn-llm-helper:continue", content: "Continue the conversation after compaction.", display: false },
+						{ triggerTurn: true, deliverAs: "nextTurn" });
+				}
+				return;
+			}
+		} catch {
+			if (!cancelled(state, signal)) {
+				state.blocked = true;
+				notice(state, "Compaction recovery could not continue; native recovery remains in control", true);
+			}
+		} finally {
+			if (current === state && state.lifetime.signal === signal) {
+				state.compacting = false;
+				update(state);
+			}
+		}
+	}
+
+	pi.on("session_start", (_event, ctx) => { activate(ctx, true, true); });
+	pi.on("session_switch", (_event, ctx) => { activate(ctx, true, true); });
+	pi.on("session_clear", (_event, ctx) => { activate(ctx, false, true); });
+	pi.on("session_branch", (_event, ctx) => { activate(ctx, false, true); });
+	pi.on("session_tree", (_event, ctx) => { activate(ctx, false, true); });
+	pi.on("before_agent_start", (_event, ctx) => { activate(ctx); });
+	pi.on("retry_fallback_applied", (_event, ctx) => { activate(ctx); });
 	pi.on("before_provider_request", (event, ctx) => {
 		diagnose(ctx);
 		if (ctx.model?.api !== "openai-responses" || !providers.has(ctx.model.provider)) return;
 		if (typeof event.payload !== "object" || event.payload === null || Array.isArray(event.payload)) return;
 		(event.payload as Record<string, unknown>)[PAYLOAD_ROUTE] = routeFor(ctx);
 		return event.payload;
+	});
+	pi.on("session_before_compact", (event) => {
+		if (current?.compacting) current.maintenanceSignal = event.signal;
+	});
+	pi.on("session_compact", (event, ctx) => {
+		const state = activate(ctx);
+		if (state.compactionId === event.compactionEntry.id) return;
+		state.compactionId = event.compactionEntry.id;
+		if (event.compactionEntry.method === "snapcompact") state.method = "soft";
+		else if (event.compactionEntry.method === "soft") state.method = "snapcompact";
+		state.pendingRefresh = true;
+		state.blocked = false;
+		update(state);
+	});
+	pi.on("turn_end", (event, ctx) => {
+		const state = activate(ctx);
+		if (!successful(event.message) || state.compacting) return;
+		const history = retainedHistory(ctx.sessionManager.getBranch());
+		if (!history.responseId || history.responseId === state.responseId) return;
+		Object.assign(state, history);
+		state.pendingRefresh = false;
+		state.blocked = false;
+		state.emergencies = 0;
+		update(state);
+		if (isTurnModel(ctx.model) && state.turns >= TURN_THRESHOLD) {
+			// Notifications do not hold the loop's persistence/abort barrier.
+			void compact(state, false, event.message.role === "assistant" && event.message.stopReason === "toolUse");
+		}
+	});
+	pi.on("agent_end", (event, ctx) => {
+		const state = activate(ctx);
+		const message = event.messages.findLast((candidate): candidate is AssistantMessage => candidate.role === "assistant");
+		if (!message || event.willContinue || !isTurnModel(ctx.model) || !isTurnLimitError(message)
+			|| message.stopReason === "aborted" || replayUnsafe(message) || state.compacting) return;
+		if (state.emergencies >= EMERGENCY_LIMIT || state.blocked) {
+			notice(state, "Turn-limit recovery exhausted; returning control to native policy", true);
+			return;
+		}
+		state.emergencies++;
+		void compact(state, true, true);
 	});
 	pi.on("agent_view_changed", (event, ctx) => {
 		attachUI(ctx);

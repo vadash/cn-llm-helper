@@ -2,13 +2,15 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AuthStorage, type Model, type StreamOptions } from "@oh-my-pi/pi-ai";
+import { AuthStorage, type AssistantMessage, type Model, type StreamOptions } from "@oh-my-pi/pi-ai";
+import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type {
 	ExtensionActions,
+	CompactOptions,
 	ExtensionAgentIdentity,
 	ExtensionContextActions,
 	ExtensionUIContext,
@@ -70,6 +72,8 @@ const servers: Array<Bun.Server<undefined>> = [];
 const requests: AbortController[] = [];
 
 interface SessionFixture {
+	compactions: CompactOptions[];
+	continuations: unknown[];
 	runner: ExtensionRunner;
 	manager: SessionManager;
 	statuses: Array<string | undefined>;
@@ -119,7 +123,42 @@ function models(
 	});
 }
 
-async function session(model: Model, agent = mainAgent, interactive = agent.kind === "main"): Promise<SessionFixture> {
+interface SessionOptions {
+	seed?: (manager: SessionManager) => void;
+	compact?: (options: CompactOptions, manager: SessionManager, runner: ExtensionRunner) => Promise<void>;
+}
+
+async function recordCompaction(manager: SessionManager, runner: ExtensionRunner, method: "snapcompact" | "soft" | "remote", firstKeptEntryId = manager.getBranch()[0]!.id): Promise<void> {
+	const id = manager.appendCompaction("local summary", undefined, firstKeptEntryId, 1000, { method });
+	const compactionEntry = manager.getEntry(id);
+	if (compactionEntry?.type !== "compaction") throw new Error("Expected recorded compaction");
+	await runner.emit({ type: "session_compact", compactionEntry, fromExtension: false });
+}
+
+function assistant(stopReason: AssistantMessage["stopReason"] = "stop", tools = 0): AssistantMessage {
+	return {
+		role: "assistant", api: "openai-responses", provider: "local", model: "test", timestamp: ++serial,
+		stopReason, content: tools ? Array.from({ length: tools }, (_, index) => ({ type: "toolCall", id: `tool-${serial}-${index}`, name: "local", arguments: {} })) : [{ type: "text", text: "ok" }],
+		usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+	};
+}
+
+function seedTurns(manager: SessionManager, count: number): void {
+	for (let index = 0; index < count; index++) manager.appendMessage(assistant());
+}
+
+async function complete(owner: SessionFixture, message = assistant()): Promise<void> {
+	owner.manager.appendMessage(message);
+	await owner.runner.emit({ type: "message_end", message });
+	await owner.runner.emit({ type: "turn_end", turnIndex: 0, message, toolResults: [] });
+}
+
+function limitFailure(): AssistantMessage {
+	return { ...assistant("error"), content: [], errorStatus: 400, errorMessage: "session_turn_limit_exceeded" };
+}
+
+async function session(model: Model, agent = mainAgent, interactive = agent.kind === "main", options: SessionOptions = {}): Promise<SessionFixture> {
 	let selected = model;
 	const statuses: Array<string | undefined> = [];
 	const diagnostics: string[] = [];
@@ -136,10 +175,18 @@ async function session(model: Model, agent = mainAgent, interactive = agent.kind
 		cnLlmHelper(pi);
 	}, root, new EventBus(), runtime, "cn-lifecycle-plugin");
 	const manager = SessionManager.inMemory(root);
+	options.seed?.(manager);
+	const compactions: CompactOptions[] = [];
+	const continuations: unknown[] = [];
 	const runner = new ExtensionRunner([extension], runtime, root, manager, registry, undefined, undefined, undefined, undefined, agent);
 	const context: ExtensionContextActions = {
 		getModel: () => selected, isIdle: () => true, abort: () => {}, hasPendingMessages: () => false,
-		shutdown: () => {}, getContextUsage: () => undefined, compact: async () => {},
+		shutdown: () => {}, getContextUsage: () => undefined, compact: async raw => {
+			if (!raw || typeof raw === "string") throw new Error("Expected compaction options");
+			compactions.push(raw);
+			if (options.compact) await options.compact(raw, manager, runner);
+			else await recordCompaction(manager, runner, raw.mode === "soft" ? "soft" : "snapcompact");
+		},
 		getSystemPrompt: () => [], getSkills: () => [], setSkillHidden: async () => {},
 	};
 	const ui: ExtensionUIContext = Object.create(runner.getUIContext());
@@ -150,11 +197,11 @@ async function session(model: Model, agent = mainAgent, interactive = agent.kind
 			if (statusWaiters[index]!.predicate(text)) statusWaiters.splice(index, 1)[0]!.resolve();
 		}
 	};
-	runner.initialize(actions, context, undefined, interactive ? ui : undefined, interactive ? "tui" : "print");
+	runner.initialize({ ...actions, sendMessage: message => { continuations.push(message); } }, context, undefined, interactive ? ui : undefined, interactive ? "tui" : "print");
 	runners.push(runner);
 	await runner.emit({ type: "session_start" });
 	return {
-		runner, manager, statuses, diagnostics,
+		runner, manager, statuses, diagnostics, compactions, continuations,
 		get status() { return statuses.at(-1); },
 		select(next: Model) { selected = next; },
 		async start() { await runner.emitBeforeAgentStart("test", undefined, []); },
@@ -198,7 +245,7 @@ function useClock(model: Model, clock: Clock): void {
 }
 
 describe("extension activation through native lifecycle", () => {
-	for (const name of ["Sol [Retry]", "Sol [rEtRy]", "Sol [Turn100] [Retry]"]) {
+	for (const name of ["Sol [Retry]", "Sol [rEtRy]"]) {
 		it(`enables literal display-name tag ${name} on arbitrary providers`, async () => {
 			const [model] = models([{ name }]);
 			const owner = await session(model!);
@@ -207,7 +254,7 @@ describe("extension activation through native lifecycle", () => {
 			expect(payload).toEqual({ input: [], [PAYLOAD_ROUTE]: { sessionId: owner.manager.getSessionId(), agentId: "Main", kind: "main" } });
 		});
 	}
-	for (const name of ["xingchi anyrouter", "Sol [INF]", "Sol [Turn100]", "Sol [ Retry ]", "Sol Retry"]) {
+	for (const name of ["xingchi anyrouter", "Sol [INF]", "Sol [ Retry ]", "Sol Retry", "Sol [ Turn100 ]", "Sol Turn100"]) {
 		it(`keeps ${name} native without a literal retry display tag`, async () => {
 			const [model] = models([{ name, id: "[Retry]-identifier" }]);
 			const owner = await session(model!);
@@ -394,5 +441,427 @@ describe("main-owned focused status", () => {
 		expect(main.status).toBe("Retries enabled · 5 min limit");
 		expect((await request(sibling, native!).result()).stopReason).toBe("stop");
 		expect(main.status).toBeUndefined();
+	});
+});
+
+describe("retained assistant turns through native lifecycle", () => {
+	for (const [name, expected] of [
+		["Sol [Turn100]", "Turns 4/100 · Auto-compact at 95"],
+		["Astra [tUrN100] [rEtRy]", "Turns 4/100 · Auto-compact at 95 · Retries enabled (10 min)"],
+		["Sol [Retry]", "Retries enabled · 10 min limit"],
+		["Sol", undefined],
+	] as const) {
+		it(`restores history with independent tags on ${name}`, async () => {
+			const [model] = models([{ name }]);
+			const owner = await session(model!, mainAgent, true, { seed: manager => seedTurns(manager, 4) });
+			expect(owner.status).toBe(expected);
+			expect(owner.compactions).toEqual([]);
+			expect(owner.continuations).toEqual([]);
+		});
+	}
+	for (const name of ["Sol [Turn100]", "Astra [Retry] [Turn100]"]) {
+		it(`leaves unsupported transport native for ${name}`, async () => {
+			const [model] = models([{ name, api: "openai-completions" }]);
+			const owner = await session(model!);
+			expect(owner.status).toBeUndefined();
+			expect(getProviderHooks(model!.provider)?.stream).toBeUndefined();
+			expect(owner.diagnostics.join("\n")).toContain("unsupported transport");
+		});
+	}
+	it("counts text and each parallel-tool response once, excluding failed and aborted attempts", async () => {
+		const [model] = models([{ name: "Sol [Turn100]" }]);
+		const owner = await session(model!);
+		await complete(owner);
+		await complete(owner, assistant("toolUse", 1));
+		await complete(owner, assistant("toolUse", 10));
+		await complete(owner, assistant("error"));
+		await complete(owner, assistant("aborted"));
+		expect(owner.status).toBe("Turns 3/100 · Auto-compact at 95");
+	});
+	it("uses the active branch, not abandoned responses or total transcript length", async () => {
+		const [model] = models([{ name: "Sol [Turn100]" }]);
+		const owner = await session(model!, mainAgent, true, { seed(manager) {
+			seedTurns(manager, 5);
+			const fork = manager.getLeafId()!;
+			seedTurns(manager, 20);
+			manager.branch(fork);
+			seedTurns(manager, 3);
+		} });
+		expect(owner.status).toBe("Turns 8/100 · Auto-compact at 95");
+		const early = owner.manager.getBranch()[1]!.id;
+		owner.manager.branch(early);
+		await owner.runner.emit({ type: "session_tree", newLeafId: early, oldLeafId: null });
+		expect(owner.status).toBe("Turns 2/100 · Auto-compact at 95");
+	});
+	it("includes retained entries preceding a compaction record and ignores older reset history", async () => {
+		const [model] = models([{ name: "Sol [Turn100]" }]);
+		const owner = await session(model!, mainAgent, true, { seed(manager) {
+			seedTurns(manager, 12);
+			const retained = manager.getBranch()[8]!.id;
+			manager.appendCompaction("summary", undefined, retained, 1000, { method: "snapcompact" });
+			seedTurns(manager, 2);
+		} });
+		expect(owner.status).toBe("Turns 6/100 · Auto-compact at 95");
+		owner.manager.appendResetBoundary();
+		seedTurns(owner.manager, 3);
+		await owner.runner.emit({ type: "session_clear" });
+		expect(owner.status).toBe("Turns 3/100 · Auto-compact at 95");
+		const retained = owner.manager.getBranch().at(-2)!.id;
+		await recordCompaction(owner.manager, owner.runner, "soft", retained);
+		await owner.runner.emit({ type: "session_start" });
+		expect(owner.status).toBe("Turns 2/100 · Auto-compact at 95");
+	});
+	it("retains history across model switches and actual differently-tagged provider requests", async () => {
+		const wire = upstream(() => success());
+		const [both, turn, retry, native] = models([
+			{ name: "Sol [Retry] [Turn100]" }, { name: "Sol [Turn100]" }, { name: "Sol [Retry]" }, { name: "Native" },
+		], wire.url);
+		const owner = await session(both!, mainAgent, true, { seed: manager => seedTurns(manager, 7) });
+		await request(owner, retry!).result();
+		expect(owner.status).toBe("Retries enabled · 10 min limit");
+		await request(owner, turn!).result();
+		expect(owner.status).toBe("Turns 7/100 · Auto-compact at 95");
+		await request(owner, native!).result();
+		expect(owner.status).toBeUndefined();
+		owner.select(native!);
+		await complete(owner);
+		owner.select(both!);
+		await owner.start();
+		expect(owner.status).toBe("Turns 8/100 · Auto-compact at 95 · Retries enabled (10 min)");
+	});
+	it("does not compact a resumed threshold history merely by opening or starting it", async () => {
+		const [model] = models([{ name: "Sol [Turn100]" }]);
+		const owner = await session(model!, mainAgent, true, { seed: manager => seedTurns(manager, 97) });
+		expect(owner.status).toBe("Turns 97/100 · Auto-compact at 95");
+		await owner.start();
+		expect(owner.compactions).toEqual([]);
+		await complete(owner);
+		await owner.waitStatus(text => text === "Context compacted · waiting for next response");
+		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact"]);
+		expect(owner.continuations).toEqual([]);
+	});
+});
+
+describe("foreground compaction and lazy retained refresh", () => {
+	it("waits for the tool batch, compacts 94 plus ten parallel tools as 95, and lazily refreshes to 24", async () => {
+		const [model] = models([{ name: "Sol [Turn100] [Retry]" }]);
+		const gate = Promise.withResolvers<void>();
+		const owner = await session(model!, mainAgent, true, {
+			seed: manager => seedTurns(manager, 94),
+			async compact(_options, manager, runner) {
+				await gate.promise;
+				await recordCompaction(manager, runner, "snapcompact", manager.getBranch()[72]!.id);
+			},
+		});
+		const batch = assistant("toolUse", 10);
+		owner.manager.appendMessage(batch);
+		await owner.runner.emit({ type: "message_end", message: batch });
+		expect(owner.status).toBe("Turns 94/100 · Auto-compact at 95 · Retries enabled (10 min)");
+		expect(owner.compactions).toEqual([]);
+		await owner.runner.emit({ type: "turn_end", turnIndex: 0, message: batch, toolResults: [] });
+		expect(owner.status).toBe("Turns 95/100 · Compacting with Snapcompact");
+		await owner.runner.emit({ type: "turn_end", turnIndex: 0, message: batch, toolResults: [] });
+		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact"]);
+		gate.resolve();
+		await owner.waitStatus(text => text?.startsWith("Context compacted") === true);
+		expect(owner.status).toBe("Context compacted · waiting for next response · Retries enabled (10 min)");
+		expect(owner.continuations).toEqual([{ customType: "cn-llm-helper:continue", content: "Continue the conversation after compaction.", display: false }]);
+		expect(owner.compactions[0]!.suppressContinuation).toBe(true);
+		await owner.runner.emit({ type: "turn_end", turnIndex: 0, message: batch, toolResults: [] });
+		expect(owner.status).toContain("waiting for next response");
+		expect(owner.compactions).toHaveLength(1);
+		await complete(owner, assistant("toolUse", 3));
+		expect(owner.status).toBe("Turns 24/100 · Auto-compact at 95 · Retries enabled (10 min)");
+		expect(owner.compactions).toHaveLength(1);
+	});
+	it("uses the next successful automatic response, not stale 95, to schedule the next Soft pass", async () => {
+		const [model] = models([{ name: "Sol [Turn100]" }]);
+		const owner = await session(model!, mainAgent, true, { seed: manager => seedTurns(manager, 94) });
+		await complete(owner, assistant("toolUse", 1));
+		await owner.waitStatus(text => text === "Context compacted · waiting for next response");
+		await owner.runner.emit({ type: "agent_end", messages: [] });
+		expect(owner.compactions).toHaveLength(1);
+		await complete(owner, assistant("toolUse", 1));
+		await owner.waitStatus(text => text === "Context compacted · waiting for next response");
+		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact", "soft"]);
+	});
+	it("marks manual/native compaction pending and recounts after automatic output; resume recounts normally", async () => {
+		const [model] = models([{ name: "Sol [Turn100] [Retry]" }]);
+		const owner = await session(model!, mainAgent, true, { seed: manager => seedTurns(manager, 12) });
+		await recordCompaction(owner.manager, owner.runner, "remote", owner.manager.getBranch()[8]!.id);
+		expect(owner.status).toBe("Context compacted · waiting for next response · Retries enabled (10 min)");
+		await complete(owner, assistant("error"));
+		expect(owner.status).toContain("waiting for next response");
+		await complete(owner, assistant("toolUse", 3));
+		expect(owner.status).toBe("Turns 5/100 · Auto-compact at 95 · Retries enabled (10 min)");
+		await recordCompaction(owner.manager, owner.runner, "soft", owner.manager.getBranch()[10]!.id);
+		expect(owner.status).toContain("waiting for next response");
+		await owner.runner.emit({ type: "session_start" });
+		expect(owner.status).toBe("Turns 3/100 · Auto-compact at 95 · Retries enabled (10 min)");
+	});
+});
+
+describe("recorded compaction methods and failure isolation", () => {
+	it("restores Soft after a recorded Snapcompact even when another method was recorded later", async () => {
+		const [model] = models([{ name: "Sol [Turn100]" }]);
+		const owner = await session(model!, mainAgent, true, { seed(manager) {
+			seedTurns(manager, 94);
+			const first = manager.getBranch()[0]!.id;
+			manager.appendCompaction("manual snap", undefined, first, 1000, { method: "snapcompact" });
+			manager.appendCompaction("native remote", undefined, first, 1000, { method: "remote" });
+		} });
+		await complete(owner);
+		await owner.waitStatus(text => text === "Context compacted · waiting for next response");
+		expect(owner.compactions.map(options => options.mode)).toEqual(["soft"]);
+		await recordCompaction(owner.manager, owner.runner, "soft");
+		await complete(owner);
+		await owner.waitStatus(text => text === "Context compacted · waiting for next response");
+		expect(owner.compactions.map(options => options.mode)).toEqual(["soft", "snapcompact"]);
+	});
+	it("tries Soft once after Snapcompact failure and advances only from the successful record", async () => {
+		const [model] = models([{ name: "Sol [Turn100]" }]);
+		const owner = await session(model!, mainAgent, true, {
+			seed: manager => seedTurns(manager, 94),
+			async compact(options, manager, runner) {
+				if (options.mode === "snapcompact") throw new Error("private payload https://secret.invalid?key=secret");
+				await recordCompaction(manager, runner, "soft");
+			},
+		});
+		await complete(owner);
+		await owner.waitStatus(text => text === "Context compacted · waiting for next response");
+		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact", "soft"]);
+		expect(owner.diagnostics.join("\n")).toContain("Snapcompact failed; trying Soft once");
+		expect(owner.diagnostics.join("\n")).not.toContain("secret");
+		await complete(owner);
+		await owner.waitStatus(text => text === "Context compacted · waiting for next response");
+		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact", "soft", "snapcompact", "soft"]);
+	});
+	it("does not churn unchanged history after Soft fails, and failed attempts do not advance the method", async () => {
+		const [model] = models([{ name: "Sol [Turn100]" }]);
+		const owner = await session(model!, mainAgent, true, {
+			seed: manager => seedTurns(manager, 94), compact: async () => { throw new Error("local summary failure"); },
+		});
+		const batch = assistant("toolUse", 1);
+		await complete(owner, batch);
+		await owner.waitStatus(text => text === "Turns 95/100 · Auto-compact at 95");
+		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact", "soft"]);
+		expect(owner.diagnostics.join("\n")).toContain("Soft compaction failed");
+		for (let index = 0; index < 3; index++) {
+			await owner.runner.emit({ type: "turn_end", turnIndex: index, message: batch, toolResults: [] });
+			await owner.runner.emit({ type: "agent_end", messages: [batch] });
+		}
+		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact", "soft"]);
+		await complete(owner);
+		await owner.waitStatus(text => text === "Turns 96/100 · Auto-compact at 95");
+		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact", "soft", "snapcompact", "soft"]);
+		await recordCompaction(owner.manager, owner.runner, "soft", owner.manager.getBranch()[90]!.id);
+		expect(owner.status).toBe("Context compacted · waiting for next response");
+		await complete(owner);
+		expect(owner.status).toBe("Turns 7/100 · Auto-compact at 95");
+	});
+	it("does not fall back or continue a natively cancelled compaction", async () => {
+		const [model] = models([{ name: "Sol [Turn100]" }]);
+		const owner = await session(model!, mainAgent, true, {
+			seed: manager => seedTurns(manager, 94), compact: async () => { throw new CompactionCancelledError(); },
+		});
+		await complete(owner, assistant("toolUse", 1));
+		await owner.waitStatus(text => text === "Turns 95/100 · Auto-compact at 95");
+		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact"]);
+		expect(owner.continuations).toEqual([]);
+	});
+});
+
+describe("session-local one-shot emergency recovery", () => {
+	it("recovers once across provider re-entry, ignores native-owned continuation, and renews after later success", async () => {
+		const [model] = models([{ name: "Astra [Turn100] [Retry]" }]);
+		const owner = await session(model!, mainAgent, true, { seed: manager => seedTurns(manager, 12) });
+		const failure = limitFailure();
+		await owner.runner.emit({ type: "message_end", message: failure });
+		expect(owner.compactions).toEqual([]);
+		await owner.runner.emit({ type: "agent_end", messages: [failure], willContinue: true });
+		expect(owner.compactions).toEqual([]);
+		await owner.runner.emit({ type: "agent_end", messages: [failure] });
+		await owner.waitStatus(text => text?.startsWith("Context compacted") === true);
+		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact"]);
+		expect(owner.continuations).toHaveLength(1);
+		await owner.start();
+		await owner.runner.emitBeforeProviderRequest({}, model);
+		await owner.runner.emit({ type: "agent_end", messages: [limitFailure()] });
+		expect(owner.compactions).toHaveLength(1);
+		expect(owner.continuations).toHaveLength(1);
+		expect(owner.diagnostics.join("\n")).toContain("Turn-limit recovery exhausted");
+		await complete(owner, assistant("toolUse", 2));
+		expect(owner.status).toBe("Turns 13/100 · Auto-compact at 95 · Retries enabled (10 min)");
+		await owner.runner.emit({ type: "agent_end", messages: [limitFailure()] });
+		await owner.waitStatus(text => text?.startsWith("Context compacted") === true);
+		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact", "soft"]);
+		expect(owner.continuations).toHaveLength(2);
+	});
+	it("tries emergency Snapcompact then Soft once, but failure never reopens the episode", async () => {
+		const [model] = models([{ name: "Astra [Turn100]" }]);
+		const owner = await session(model!, mainAgent, true, {
+			seed: manager => seedTurns(manager, 12), compact: async () => { throw new Error("private summary failure"); },
+		});
+		await owner.runner.emit({ type: "agent_end", messages: [limitFailure()] });
+		await owner.waitStatus(text => text === "Turns 12/100 · Auto-compact at 95");
+		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact", "soft"]);
+		await owner.runner.emit({ type: "agent_end", messages: [limitFailure()] });
+		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact", "soft"]);
+		expect(owner.continuations).toEqual([]);
+		expect(owner.diagnostics.join("\n")).toContain("Soft compaction failed");
+	});
+	for (const [label, build] of [
+		["cancelled response", () => ({ ...limitFailure(), stopReason: "aborted" as const })],
+		["committed text", () => ({ ...limitFailure(), content: assistant().content })],
+		["committed parallel tools", () => ({ ...limitFailure(), content: assistant("toolUse", 3).content })],
+		["committed thinking", () => ({ ...limitFailure(), content: [{ type: "thinking" as const, thinking: "already streamed" }] })],
+		["unrecognized diagnostic", () => ({ ...limitFailure(), errorMessage: "conversation has reached 100 turns" })],
+	] as const) {
+		it(`leaves ${label} to native policy without replay`, async () => {
+			const [model] = models([{ name: "Astra [Turn100] [Retry]" }]);
+			const owner = await session(model!, mainAgent, true, { seed: manager => seedTurns(manager, 12) });
+			await owner.runner.emit({ type: "agent_end", messages: [build()] });
+			expect(owner.compactions).toEqual([]);
+			expect(owner.continuations).toEqual([]);
+		});
+	}
+	it("does not recover after native fallback selects an untagged model", async () => {
+		const [both, native] = models([{ name: "Astra [Turn100] [Retry]" }, { name: "Native" }]);
+		const owner = await session(both!);
+		owner.select(native!);
+		await owner.runner.emit({ type: "retry_fallback_applied", from: "primary", to: "native", role: "main" });
+		await owner.runner.emit({ type: "agent_end", messages: [limitFailure()] });
+		expect(owner.compactions).toEqual([]);
+		expect(owner.status).toBeUndefined();
+	});
+	it("keeps known-limit lifecycle errors native without the independent turn tag", async () => {
+		const [retry] = models([{ name: "Astra [Retry]" }]);
+		const owner = await session(retry!);
+		await owner.runner.emit({ type: "agent_end", messages: [limitFailure()] });
+		expect(owner.compactions).toEqual([]);
+		expect(owner.status).toBe("Retries enabled · 10 min limit");
+	});
+});
+
+describe("combined focused turn and retry activity", () => {
+	it("follows each known agent's independent tags and count, then clears unknown focus", async () => {
+		const [both, turn, retry, native] = models([
+			{ name: "Both [Turn100] [Retry]" }, { name: "Turn [Turn100]" }, { name: "Retry [Retry]" }, { name: "Native" },
+		]);
+		const main = await session(both!, mainAgent, true, { seed: manager => seedTurns(manager, 24) });
+		const first = await session(both!, childAgent("child-a"), false, { seed: manager => seedTurns(manager, 8) });
+		const nested = await session(turn!, childAgent("nested", 2), false, { seed: manager => seedTurns(manager, 3) });
+		const retryChild = await session(retry!, childAgent("retry"));
+		const nativeChild = await session(native!, childAgent("native"));
+		await main.focus(first, "child-a");
+		expect(main.status).toBe("Turns 8/100 · Auto-compact at 95 · Retries enabled (5 min)");
+		await main.focus(nested, "nested");
+		expect(main.status).toBe("Turns 3/100 · Auto-compact at 95");
+		await main.focus(retryChild, "retry");
+		expect(main.status).toBe("Retries enabled · 5 min limit");
+		await main.focus(nativeChild, "native");
+		expect(main.status).toBeUndefined();
+		await main.focus(main);
+		expect(main.status).toBe("Turns 24/100 · Auto-compact at 95 · Retries enabled (10 min)");
+		await main.runner.emit({ type: "agent_view_changed", sessionId: "unknown-turn-session", agentId: "unknown", previousAgentId: undefined });
+		expect(main.status).toBeUndefined();
+		await complete(first);
+		expect(main.status).toBeUndefined();
+		await main.focus(first, "child-a");
+		expect(main.status).toBe("Turns 9/100 · Auto-compact at 95 · Retries enabled (5 min)");
+		expect(first.statuses).toEqual([]);
+		expect(nested.statuses).toEqual([]);
+	});
+	it("reconstructs a fresh session without retaining the previous identity's turns or child role", async () => {
+		const [model] = models([{ name: "Both [Turn100] [Retry]" }]);
+		const main = await session(model!, mainAgent, true, { seed: manager => seedTurns(manager, 24) });
+		const child = await session(model!, childAgent("nested", 2), false, { seed: manager => seedTurns(manager, 7) });
+		const previous = main.manager.getSessionId();
+		await main.manager.newSession();
+		await main.runner.emit({ type: "session_start" });
+		expect(main.status).toBe("Turns 0/100 · Auto-compact at 95 · Retries enabled (10 min)");
+		await main.runner.emit({ type: "agent_view_changed", sessionId: previous, agentId: "Main", previousAgentId: undefined });
+		expect(main.status).toBeUndefined();
+		await main.focus(child, "nested");
+		expect(main.status).toBe("Turns 7/100 · Auto-compact at 95 · Retries enabled (5 min)");
+		const payload = await main.runner.emitBeforeProviderRequest({}, model);
+		expect(payload).toEqual({ [PAYLOAD_ROUTE]: { sessionId: main.manager.getSessionId(), agentId: "Main", kind: "main" } });
+		await main.focus(main);
+		expect(main.status).toBe("Turns 0/100 · Auto-compact at 95 · Retries enabled (10 min)");
+	});
+	it("retains focused child turns through actual provider retry wait, request, and recovery updates", async () => {
+		const gate = Promise.withResolvers<Response>();
+		const wire = upstream((_payload, index) => index === 1
+			? new Response(JSON.stringify({ error: { message: "busy" } }), { status: 503 }) : gate.promise);
+		const [model] = models([{ name: "Sol [Turn100] [Retry]" }], wire.url);
+		const main = await session(model!, mainAgent, true, { seed: manager => seedTurns(manager, 24) });
+		const child = await session(model!, childAgent("child-a"), false, { seed: manager => seedTurns(manager, 8) });
+		await main.focus(child, "child-a");
+		const clock = new Clock(new Date(2026, 0, 1, 14, 31, 50).getTime());
+		useClock(model!, clock);
+		const result = request(child, model!).result();
+		await main.waitStatus(text => text?.includes(" · Retry 1 at ") === true);
+		expect(main.status).toBe("Turns 8/100 · Retry 1 at 14:32 · Retry window ends 14:36");
+		await clock.advance(10_000);
+		await main.waitStatus(text => text?.includes(" requesting ") === true);
+		expect(main.status).toBe("Turns 8/100 · Retry 1 requesting · Retry window ends 14:36");
+		await main.focus(main);
+		expect(main.status).toBe("Turns 24/100 · Auto-compact at 95 · Retries enabled (10 min)");
+		await main.focus(child, "child-a");
+		expect(main.status).toBe("Turns 8/100 · Retry 1 requesting · Retry window ends 14:36");
+		gate.resolve(success());
+		await result;
+		expect(main.status).toBe("Turns 8/100 · Auto-compact at 95 · Retries enabled (5 min)");
+	});
+	it("renders focused child compaction and pending refresh without overwriting main or sibling history", async () => {
+		const [model] = models([{ name: "Both [Turn100] [Retry]" }]);
+		const gate = Promise.withResolvers<void>();
+		const main = await session(model!, mainAgent, true, { seed: manager => seedTurns(manager, 24) });
+		const child = await session(model!, childAgent("child-a"), false, {
+			seed: manager => seedTurns(manager, 94),
+			async compact(_options, manager, runner) { await gate.promise; await recordCompaction(manager, runner, "snapcompact", manager.getBranch()[90]!.id); },
+		});
+		const sibling = await session(model!, childAgent("child-b"), false, { seed: manager => seedTurns(manager, 11) });
+		await main.focus(child, "child-a");
+		await complete(child, assistant("toolUse", 10));
+		expect(main.status).toBe("Turns 95/100 · Compacting with Snapcompact");
+		await main.focus(main);
+		expect(main.status).toBe("Turns 24/100 · Auto-compact at 95 · Retries enabled (10 min)");
+		await main.focus(sibling, "child-b");
+		expect(main.status).toBe("Turns 11/100 · Auto-compact at 95 · Retries enabled (5 min)");
+		await main.focus(child, "child-a");
+		expect(main.status).toBe("Turns 95/100 · Compacting with Snapcompact");
+		gate.resolve();
+		await main.waitStatus(text => text?.startsWith("Context compacted") === true);
+		expect(main.status).toBe("Context compacted · waiting for next response · Retries enabled (5 min)");
+		await complete(child, assistant("toolUse", 1));
+		expect(main.status).toBe("Turns 6/100 · Auto-compact at 95 · Retries enabled (5 min)");
+		await main.focus(main);
+		expect(main.status).toBe("Turns 24/100 · Auto-compact at 95 · Retries enabled (10 min)");
+	});
+	it("does not continue maintenance after a session is cancelled, without touching a sibling", async () => {
+		const [model] = models([{ name: "Both [Turn100] [Retry]" }]);
+		const gate = Promise.withResolvers<void>();
+		const finished = Promise.withResolvers<void>();
+		const main = await session(model!);
+		const child = await session(model!, childAgent("child-a"), false, {
+			seed: manager => seedTurns(manager, 94),
+			async compact(options) {
+				try { await gate.promise; if (options.signal?.aborted) throw new CompactionCancelledError(); }
+				finally { finished.resolve(); }
+			},
+		});
+		const sibling = await session(model!, childAgent("child-b"), false, { seed: manager => seedTurns(manager, 11) });
+		await complete(child, assistant("toolUse", 1));
+		await child.runner.emit({ type: "session_shutdown" });
+		gate.resolve();
+		await finished.promise;
+		await main.focus(child, "child-a");
+		expect(main.status).toBeUndefined();
+		expect(child.continuations).toEqual([]);
+		await main.focus(sibling, "child-b");
+		expect(main.status).toBe("Turns 11/100 · Auto-compact at 95 · Retries enabled (5 min)");
+		await complete(sibling);
+		expect(main.status).toBe("Turns 12/100 · Auto-compact at 95 · Retries enabled (5 min)");
 	});
 });

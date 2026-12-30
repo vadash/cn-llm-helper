@@ -5,7 +5,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { createRetryStream } from "../src/retry";
 import { PAYLOAD_ROUTE, type RequestRoute } from "../src/state";
 import { Clock } from "./clock";
-import { context, frame, routeOptions } from "./upstream";
+import { context, frame, routeOptions, textEvents } from "./upstream";
 
 type WireRequest = { at: number; body: Record<string, unknown> };
 
@@ -35,6 +35,9 @@ let sequence = 0;
 function nativeFixture(config: {
 	kind?: RequestRoute["kind"];
 	websocket?: boolean;
+	name?: string;
+	maxHttpAttempts?: number;
+	onResponse?: StreamOptions["onResponse"];
 	post?: (index: number) => Response;
 	poll?: (index: number) => Response;
 }) {
@@ -85,7 +88,7 @@ function nativeFixture(config: {
 		? getBundledModel("openai", "gpt-5-mini")
 		: getBundledModel("muse-code", "muse-spark-1.3");
 	const selected = {
-		...base, name: "Native recovery [Retry]", baseUrl: `http://127.0.0.1:${server.port}/v1`,
+		...base, name: config.name ?? "Native recovery [Retry]", baseUrl: `http://127.0.0.1:${server.port}/v1`,
 		preferWebsockets: config.websocket === true,
 	} as Model<"openai-responses">;
 	const reports: ProviderRetry[] = [];
@@ -101,6 +104,7 @@ function nativeFixture(config: {
 	};
 	const options: StreamOptions = routeOptions(route, localFetch, {
 		signal: controller.signal, providerSessionState, statefulResponses: false, storeResponses: true,
+		maxHttpAttempts: config.maxHttpAttempts, onResponse: config.onResponse,
 		onProviderRetry(retry) { reports.push(retry); io.notify(); },
 	});
 	const stream = createRetryStream({ debug: log, warn: log, error: log }, clock)(selected, context, options);
@@ -155,6 +159,64 @@ function emptyCompletion(): Response {
 		usage: { input_tokens: 5, output_tokens: 0, total_tokens: 5 },
 	} }), { headers: { "content-type": "text/event-stream" } });
 }
+
+describe("turn-only native adapter ownership", () => {
+	test("ordinary HTTP errors retain the configured native attempt budget and successful response hook", async () => {
+		const responses: number[] = [];
+		const f = nativeFixture({
+			name: "Astra [turn100]", maxHttpAttempts: 2,
+			onResponse(response) { responses.push(response.status); },
+			post: index => index === 1
+				? Response.json({ error: { message: "ordinary upstream unavailable" } }, { status: 503, headers: { "retry-after-ms": "0" } })
+				: new Response(textEvents("native recovery").map(frame).join(""), { headers: { "content-type": "text/event-stream" } }),
+		});
+		try {
+			await f.io.until(() => f.settled, "ordinary native retry succeeds without plugin patience");
+			const result = await f.result;
+			expect(result.stopReason).toBe("stop");
+			expect(result.content).toContainEqual(expect.objectContaining({ type: "text", text: "native recovery" }));
+			expect(f.posts.map(request => request.at)).toEqual([0, 0]);
+			expect(f.reports).toHaveLength(1);
+			expect(f.reports[0]).toMatchObject({ maxAttempts: 2, status: 503, delayMs: 0 });
+			expect(responses).toEqual([200]);
+			expect(f.logs.some(log => log.fields?.deadline !== undefined)).toBe(false);
+			expect(f.clock.pending).toBe(0);
+		} finally { await f.close(); }
+	});
+
+	test("ordinary HTTP rejection stops at its native budget without opening a plugin window", async () => {
+		const f = nativeFixture({
+			name: "Astra [Turn100]", maxHttpAttempts: 2,
+			post: () => Response.json({ error: { message: "ordinary upstream unavailable" } }, { status: 503, headers: { "retry-after-ms": "0" } }),
+		});
+		try {
+			await f.io.until(() => f.settled, "ordinary native retry budget is spent");
+			expect(await f.result).toMatchObject({ stopReason: "error", errorStatus: 503, errorMessage: expect.stringContaining("ordinary upstream unavailable") });
+			expect(f.posts.map(request => request.at)).toEqual([0, 0]);
+			expect(f.reports).toHaveLength(1);
+			expect(f.reports[0]).toMatchObject({ maxAttempts: 2, status: 503, delayMs: 0 });
+			expect(f.logs.some(log => log.fields?.deadline !== undefined)).toBe(false);
+			expect(f.clock.pending).toBe(0);
+		} finally { await f.close(); }
+	});
+
+	test.each([429, 503])("known HTTP %i rejection reaches lifecycle before native transport replay", async status => {
+		const f = nativeFixture({
+			name: "Sol [TURN100]", maxHttpAttempts: 4,
+			post: () => Response.json({ error: { message: "Provider conversation rejected", param: "session_turn_limit_exceeded" } }, { status }),
+		});
+		try {
+			await f.io.until(() => f.settled, "known limit is returned immediately");
+			const result = await f.result;
+			expect(result).toMatchObject({ stopReason: "error", errorStatus: status, errorMessage: expect.stringContaining("session_turn_limit_exceeded") });
+			expect(result.errorInternal).not.toBe(true);
+			expect(f.posts.map(request => request.at)).toEqual([0]);
+			expect(f.reports).toEqual([]);
+			expect(f.logs.some(log => log.action.endsWith("turn limit rejected"))).toBe(true);
+			expect(f.clock.pending).toBe(0);
+		} finally { await f.close(); }
+	});
+});
 
 describe("native WebSocket recovery", () => {
 	test.each([

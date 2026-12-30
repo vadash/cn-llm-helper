@@ -1,14 +1,133 @@
 import { describe, expect, test } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { type as schema } from "@oh-my-pi/omptype";
 import { getState, PAYLOAD_ROUTE } from "../src/state";
 import { hostFixture } from "./host-fixture";
-import { http, silent, success, Upstream } from "./upstream";
+import { completed, frame, http, silent, success, Upstream } from "./upstream";
 
 const schedule = [0, 10_000, 30_000, 60_000, 120_000, 240_000, 360_000, 480_000];
 
+function afterAssistant(fixture: { session: AgentSession }, predicate: (message: AssistantMessage) => boolean): Promise<void> {
+	const gate = Promise.withResolvers<void>();
+	const unsubscribe = fixture.session.subscribe(event => {
+		if (event.type === "message_end" && event.message.role === "assistant" && predicate(event.message)) {
+			unsubscribe();
+			gate.resolve();
+		}
+	});
+	return gate.promise;
+}
+
 describe("real AgentSession recovery with the bounded native Responses plugin", () => {
+	test("94 plus one parallel-tool response compacts only after both effects finish and never replays them", async () => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const effects: string[] = [];
+		let activeTools = 0;
+		const parameters = schema({ value: "string" });
+		const tool: AgentTool<typeof parameters> = {
+			name: "record", label: "Record", description: "Record one local effect", parameters,
+			async execute(_id, params) {
+				activeTools++;
+				started.resolve();
+				await release.promise;
+				effects.push(params.value);
+				activeTools--;
+				return { content: [{ type: "text", text: "Recorded" }], details: {} };
+			},
+		};
+		const f = await hostFixture({ tags: "[Turn100] [Retry]", retainedTurns: 94, vision: true,
+			tools: [tool],
+			primary: { steps: [() => {
+				const events: unknown[] = [{ type: "response.created", response: { id: "parallel" } }];
+				for (let index = 0; index < 2; index++) {
+					const item = { type: "function_call", id: `fc_${index}`, call_id: `call_${index}`, name: "record", arguments: JSON.stringify({ value: String(index) }), status: "completed" };
+					events.push({ type: "response.output_item.added", output_index: index, item: { ...item, arguments: "" } },
+						{ type: "response.function_call_arguments.delta", item_id: item.id, output_index: index, delta: item.arguments },
+						{ type: "response.output_item.done", output_index: index, item });
+				}
+				events.push(completed());
+				return new Response(events.map(frame).join(""), { headers: { "content-type": "text/event-stream" } });
+			}], repeat: success("After parallel tools") },
+			settings: { "retry.enabled": false, "compaction.keepRecentTokens": 1 },
+		});
+		const compacted = Promise.withResolvers<void>();
+		let atCompaction: { active: number; count: number; effects: string[] } | undefined;
+		f.session.subscribe(event => {
+			if (event.type === "manual_compaction_start") atCompaction = {
+				active: activeTools, effects: [...effects],
+				count: f.manager.buildSessionContext().messages.filter(message => message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted").length,
+			};
+			if (event.type === "manual_compaction_end") compacted.resolve();
+		});
+		const run = f.run();
+		await started.promise;
+		expect(f.manager.getBranch().filter(entry => entry.type === "compaction")).toEqual([]);
+		release.resolve();
+		await compacted.promise;
+		await run;
+		await f.session.waitForIdle();
+		expect(effects.sort()).toEqual(["0", "1"]);
+		expect(atCompaction).toMatchObject({ active: 0, count: 95, effects: expect.arrayContaining(effects) });
+		expect(f.events.filter(event => event.type === "manual_compaction_end" && event.errorMessage)).toEqual([]);
+		expect(f.manager.getBranch().filter(entry => entry.type === "compaction").map(entry => entry.method)).toEqual(["snapcompact"]);
+		expect(f.clock.pending).toBe(0);
+	}, 15_000);
+	test("one native Snapcompact limit recovery resumes exactly once without renewing plugin patience", async () => {
+		const f = await hostFixture({ tags: "[Turn100] [Retry]", retainedTurns: 12, vision: true,
+			primary: { steps: [http(400, undefined, "session_turn_limit_exceeded"), success("Recovered compacted response")] },
+			settings: { "retry.enabled": false, "compaction.keepRecentTokens": 1 },
+		});
+		const recovered = afterAssistant(f, message => message.content.some(part => part.type === "text" && part.text === "Recovered compacted response"));
+		await f.run();
+		await recovered;
+		await f.session.waitForIdle();
+		expect(f.sources.get("primary")!.requests).toHaveLength(2);
+		expect(f.events.filter(event => event.type === "manual_compaction_end" && event.errorMessage)).toEqual([]);
+		expect(f.manager.getBranch().filter(entry => entry.type === "compaction").map(entry => entry.method)).toEqual(["snapcompact"]);
+		expect(f.manager.getBranch().filter(entry => entry.type === "custom_message" && entry.customType === "cn-llm-helper:continue")).toHaveLength(1);
+		expect(f.last().content).toContainEqual(expect.objectContaining({ type: "text", text: "Recovered compacted response" }));
+		expect(f.clock.pending).toBe(0);
+	}, 15_000);
+
+	test("repeated known-limit rejection stops after one native compaction across provider reentry", async () => {
+		const f = await hostFixture({ tags: "[Turn100] [Retry]", retainedTurns: 12, vision: true,
+			primary: { repeat: http(400, undefined, "session_turn_limit_exceeded") },
+			settings: { "retry.enabled": false, "compaction.keepRecentTokens": 1 },
+		});
+		let failures = 0;
+		const rejected = afterAssistant(f, message => message.errorMessage?.includes("session_turn_limit_exceeded") === true && ++failures === 2);
+		await f.run();
+		await rejected;
+		await f.session.waitForIdle();
+		expect(f.sources.get("primary")!.requests).toHaveLength(2);
+		expect(f.events.filter(event => event.type === "manual_compaction_end" && event.errorMessage)).toEqual([]);
+		expect(f.manager.getBranch().filter(entry => entry.type === "compaction").map(entry => entry.method)).toEqual(["snapcompact"]);
+		expect(f.manager.getBranch().filter(entry => entry.type === "custom_message" && entry.customType === "cn-llm-helper:continue")).toHaveLength(1);
+		expect(f.clock.pending).toBe(0);
+	}, 15_000);
+
+	test("manual native Soft uses the untagged summarizer and lazily refreshes on the next response", async () => {
+		const f = await hostFixture({ tags: "[Turn100] [Retry]", retainedTurns: 12,
+			primary: { steps: [success("Next automatic response")] },
+			summary: { repeat: success("Retained summary") },
+			settings: { "retry.enabled": false, "compaction.keepRecentTokens": 1 },
+		});
+		await f.session.compact(undefined, { mode: "soft", suppressContinuation: true });
+		expect(f.sources.get("primary")!.requests).toHaveLength(0);
+		expect(f.manager.getBranch().filter(entry => entry.type === "compaction").map(entry => ({ method: entry.method, summary: entry.summary }))).toEqual([
+			{ method: "soft", summary: expect.stringContaining("Retained summary") },
+		]);
+		await f.run();
+		expect(f.sources.get("primary")!.requests).toHaveLength(1);
+		expect(f.last().content).toContainEqual(expect.objectContaining({ type: "text", text: "Next automatic response" }));
+		expect(f.clock.pending).toBe(0);
+	}, 15_000);
 	test("exhausted 503 enters eligible native fallback without reopening the primary", async () => {
-		const f = await hostFixture({ primary: { repeat: http(503) }, fallback: { steps: [success("native fallback answer")] } });
+		const f = await hostFixture({ tags: "[Turn100] [Retry]", primary: { repeat: http(503) }, fallback: { steps: [success("native fallback answer")] } });
 		const run = f.run();
 		await f.started();
 		await f.clock.advance(600_000);

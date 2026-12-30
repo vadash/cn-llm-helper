@@ -1,5 +1,5 @@
 import { afterEach } from "bun:test";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { streamSimple, type AssistantMessage, type Model, type StreamOptions } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -17,6 +17,7 @@ import { createRetryStream } from "../src/retry";
 import { Clock } from "./clock";
 import { hostRoot } from "./host-resolver";
 import { Upstream, type UpstreamStep } from "./upstream";
+import { seedHistory } from "./history";
 
 // The supplied read-only checkout is selected at runtime with OMP_TEST_HOST.
 const native = await import(join(hostRoot, "packages/coding-agent/test/helpers/retry-fallback-harness.ts"));
@@ -34,7 +35,12 @@ let serial = 0;
 
 export async function hostFixture(config: {
 	primary: { steps?: UpstreamStep[]; repeat?: UpstreamStep };
-	fallback?: { tagged?: boolean; steps?: UpstreamStep[]; repeat?: UpstreamStep };
+	fallback?: { tagged?: boolean; tags?: string; steps?: UpstreamStep[]; repeat?: UpstreamStep };
+	tags?: string;
+	retainedTurns?: number;
+	vision?: boolean;
+	tools?: AgentTool[];
+	summary?: { steps?: UpstreamStep[]; repeat?: UpstreamStep };
 	kind?: "main" | "sub";
 	settings?: Record<string, unknown>;
 	options?: Pick<StreamOptions, "onResponse" | "onPayload" | "onSseEvent">;
@@ -42,25 +48,27 @@ export async function hostFixture(config: {
 	const clock = new Clock();
 	const provider = `cn-host-${++serial}`;
 	providers.push(provider);
-	const definitions = [{ id: "primary", name: "Primary [Retry]" }, ...(config.fallback ? [{ id: "fallback", name: config.fallback.tagged ? "Fallback [Retry]" : "Fallback" }] : [])];
+	const definitions = [{ id: "primary", name: `Primary ${config.tags ?? "[Retry]"}` }, ...(config.fallback ? [{ id: "fallback", name: `Fallback ${config.fallback.tags ?? (config.fallback.tagged ? "[Retry]" : "")}` }] : []),
+		...(config.summary ? [{ id: "summary", name: "Untagged summary" }] : [])];
 	host.registry.registerProvider(provider, {
 		api: "openai-responses", baseUrl: "http://127.0.0.1:1/v1", apiKey: "local-test-only",
-		models: definitions.map((definition): ProviderModelConfig => ({ ...definition, reasoning: false, input: ["text"], contextWindow: 128_000, maxTokens: 256,
+		models: definitions.map((definition): ProviderModelConfig => ({ ...definition, reasoning: false, input: config.vision ? ["text", "image"] : ["text"], contextWindow: 128_000, maxTokens: definition.id === "summary" ? 8192 : 256,
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } })),
 	});
 	const models = definitions.map(definition => {
 		const selected = host.registry.find(provider, definition.id);
 		if (!selected) throw new Error("Missing registered host fixture model");
-		return { ...selected, preferWebsockets: false } as Model;
+		return { ...selected, preferWebsockets: false, ...(config.summary && definition.id === "primary" ? { compactionModel: `${provider}/summary` } : {}) } as Model;
 	});
 	const primary = models[0]!;
-	const fallback = models[1];
+	const fallback = config.fallback ? models.find(model => model.id === "fallback") : undefined;
 	const selector = (selected: Model) => `${selected.provider}/${selected.id}`;
 	const settings: Settings = native.retrySettings({
 		"retry.modelFallback": true, "retry.fallbackChains": fallback ? { default: [selector(fallback)] } : {},
 		...config.settings,
 	}, { default: selector(primary) });
 	const manager = SessionManager.inMemory(host.tempDir.path());
+	seedHistory(manager, primary, config.retainedTurns ?? 0, config.vision);
 	const identity: ExtensionAgentIdentity = config.kind === "sub"
 		? { kind: "sub", id: `Child-${serial}`, name: "task", depth: 2, parentId: "Parent" }
 		: { kind: "main", id: `Main-${serial}`, name: "main", depth: 0 };
@@ -69,6 +77,7 @@ export async function hostFixture(config: {
 	const runner = new ExtensionRunner([extension], runtime, host.tempDir.path(), manager, host.registry, undefined, undefined, undefined, undefined, identity);
 	const sources = new Map<string, Upstream>([[primary.id, new Upstream(clock, config.primary.steps ?? [], config.primary.repeat)]]);
 	if (fallback && config.fallback) sources.set(fallback.id, new Upstream(clock, config.fallback.steps ?? [], config.fallback.repeat));
+	if (config.summary) sources.set("summary", new Upstream(clock, config.summary.steps ?? [], config.summary.repeat));
 	const dispatched: Array<{ model: string; sessionId?: string }> = [];
 	const terminals: AssistantMessage[] = [];
 	const events: AgentSessionEvent[] = [];
@@ -84,7 +93,7 @@ export async function hostFixture(config: {
 		return runner.emitBeforeProviderRequest(replacement === undefined ? payload : replacement, selected, signal);
 	};
 	const agent = new Agent({
-		initialState: { model: primary, systemPrompt: ["Local host integration"], tools: [], messages: [] },
+		initialState: { model: primary, systemPrompt: ["Local host integration"], tools: config.tools ?? [], messages: manager.buildSessionContext().messages },
 		getApiKey: () => "local-test-only", onPayload,
 		streamFn: (selected, context, options) => {
 			dispatched.push({ model: selected.id, sessionId: options?.sessionId });
@@ -103,7 +112,13 @@ export async function hostFixture(config: {
 		},
 	});
 	const session = host.session({ agent, sessionManager: manager, settings, modelRegistry: host.registry,
-		extensionRunner: runner, onPayload, agentId: identity.id, agentKind: identity.kind });
+		extensionRunner: runner, onPayload, agentId: identity.id, agentKind: identity.kind,
+		...(config.summary ? { sideStreamFn: (selected, context, options) => {
+			const source = sources.get(selected.id);
+			if (!source) throw new Error(`Unexpected summary model ${selected.id}`);
+			return streamSimple(selected, context, { ...options, parentSessionId: manager.getSessionId(), preferWebsockets: false, fetch: source.fetch });
+		} } : {}),
+	});
 	session.subscribe(event => {
 		events.push(event);
 		if (event.type === "message_end" && event.message.role === "assistant") terminals.push(event.message);
@@ -114,7 +129,7 @@ export async function hostFixture(config: {
 	});
 	host.registry.registerProvider(provider, { stream: createRetryStream(logger, clock) });
 	return {
-		clock, session, manager, identity, primary, fallback, dispatched, terminals, events, logs, sources,
+		clock, session, manager, identity, primary, fallback, dispatched, terminals, events, logs, sources, runner,
 		started: (id = primary.id) => started.get(id)!.promise,
 		async run(text = "Continue locally") { await session.prompt(text); await session.waitForIdle(); },
 		last() {

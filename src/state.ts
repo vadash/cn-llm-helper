@@ -13,6 +13,10 @@ export type RetryState = {
 	attempt?: number;
 	nextRetryAt?: number;
 	deadline?: number;
+	turnEnabled?: boolean;
+	turns?: number;
+	pendingRefresh?: boolean;
+	compacting?: "snapcompact" | "soft" | false;
 };
 
 const states = new Map<string, { state: RetryState }>();
@@ -20,7 +24,12 @@ const listeners = new Set<() => void>();
 
 export function publishState(state: RetryState): void {
 	const entry = states.get(state.route.sessionId);
-	if (entry) entry.state = state;
+	if (entry) entry.state = { ...state,
+		turnEnabled: state.turnEnabled ?? entry.state.turnEnabled,
+		turns: state.turns ?? entry.state.turns,
+		pendingRefresh: state.pendingRefresh ?? entry.state.pendingRefresh,
+		compacting: state.compacting ?? entry.state.compacting,
+	};
 	else states.set(state.route.sessionId, { state });
 	for (const listener of listeners) listener();
 }

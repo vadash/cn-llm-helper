@@ -102,12 +102,14 @@ beforeEach(async () => {
 	} });
 	const baseUrl = `http://127.0.0.1:${wire.port}/v1`;
 	const modelConfig = (definition: { id: string; name: string }): ProviderModelConfig => ({
-		...definition, reasoning: false, input: ["text"], contextWindow: 8192, maxTokens: 256,
+		...definition, reasoning: false, input: ["text"], contextWindow: 128_000, maxTokens: definition.id === "summary" ? 8192 : 256,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	});
 	registry.registerProvider(provider, {
 		baseUrl, api: "openai-responses", apiKey: "local-worker-test-only",
-		models: [...definitions, { id: "summary", name: "Untagged summary" }].map(modelConfig),
+		models: [...definitions, { id: "summary", name: "Untagged summary" },
+			{ id: "turn-child", name: "Worker [Turn100] [Retry]" },
+			{ id: "turn-nested", name: "Nested [tUrN100]" }].map(modelConfig),
 	});
 	registry.registerProvider(nativeProvider, {
 		baseUrl, api: "openai-responses", apiKey: "local-worker-test-only",
@@ -143,6 +145,89 @@ afterAll(() => {
 });
 
 describe("native worker mirror and plugin lifecycle", () => {
+	it("cancels real worker emergency maintenance without a continuation or sibling corruption", async () => {
+		const summarizing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		serve = async ({ body, attempt }) => {
+			if (body.model === "summary") { summarizing.resolve(); await release.promise; return success("Cancelled summary"); }
+			if (body.model === "turn-child" && attempt === 1) return Response.json({ error: { message: "session_turn_limit_exceeded" } }, { status: 400 });
+			return success("Surviving nested session");
+		};
+		await main.fallback(find("turn-child"));
+		const childId = await bridge!.probe.openNative(registry, bus, root, "cancel-turn", 1, provider, "turn-child");
+		const nestedId = await bridge!.probe.openNative(registry, bus, root, "survive-turn", 2, provider, "turn-nested");
+		const run = bridge!.probe.runNative("cancel-turn");
+		requests.push(run);
+		await summarizing.promise;
+		await main.focus(childId, "cancel-turn");
+		await main.waitStatus(text => text?.includes("Compacting with Soft") === true);
+		await bridge!.probe.abortNative("cancel-turn");
+		release.resolve();
+		await run;
+		await bridge!.probe.runNative("survive-turn");
+		await main.focus(nestedId, "survive-turn");
+		await main.waitStatus(text => text === "Turns 13/100 · Auto-compact at 95");
+		const cancelled = await bridge!.probe.nativeSnapshot("cancel-turn");
+		expect(cancelled.compactions).toEqual([]);
+		expect(cancelled.continuations).toBe(0);
+		expect(cancelled.answers).toEqual([]);
+		expect(payloads.filter(item => item.body.model === "turn-child")).toHaveLength(1);
+		await main.focus(main.manager.getSessionId());
+		expect(main.status).toBe("Turns 0/100 · Auto-compact at 95 · Retries enabled (10 min)");
+	}, 15_000);
+	it("recovers real worker and nested sessions once through native Soft fallback with isolated combined status", async () => {
+		const summaries = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let summaryCount = 0;
+		serve = async ({ body, attempt }) => {
+			if (body.model === "summary") {
+				if (++summaryCount === 2) summaries.resolve();
+				await release.promise;
+				return success("Local compacted task context");
+			}
+			if (String(body.model).startsWith("turn-") && attempt === 1) {
+				return Response.json({ error: { message: "This conversation has reached 100 model turns (session_turn_limit_exceeded)" } }, { status: 400 });
+			}
+			return success(`Recovered ${body.model}`);
+		};
+		await main.fallback(find("turn-child"));
+		const childId = await bridge!.probe.openNative(registry, bus, root, "worker-turn", 1, provider, "turn-child");
+		const nestedId = await bridge!.probe.openNative(registry, bus, root, "nested-turn", 2, provider, "turn-nested");
+		await main.focus(childId, "worker-turn");
+		await main.waitStatus(text => text?.includes("Turns 12/100") === true);
+		expect(main.status).toContain("Retries enabled (5 min)");
+		const childRun = bridge!.probe.runNative("worker-turn");
+		const nestedRun = bridge!.probe.runNative("nested-turn");
+		requests.push(childRun, nestedRun);
+		await summaries.promise;
+		await main.focus(childId, "worker-turn");
+		await main.waitStatus(text => text?.includes("Compacting with Soft") === true);
+		expect(main.status).toContain("Turns 12/100");
+		await main.focus(nestedId, "nested-turn");
+		await main.waitStatus(text => text?.includes("Compacting with Soft") === true);
+		expect(main.status).not.toContain("Retries");
+		await main.focus(main.manager.getSessionId());
+		expect(main.status).toBe("Turns 0/100 · Auto-compact at 95 · Retries enabled (10 min)");
+		release.resolve();
+		await Promise.all([childRun, nestedRun]);
+		await main.focus(childId, "worker-turn");
+		await main.waitStatus(text => text?.includes("Auto-compact at 95") === true && !text.includes("Turns 12/100"));
+		expect(main.status).toContain("Retries enabled (5 min)");
+		for (const id of ["worker-turn", "nested-turn"]) {
+			const snapshot = await bridge!.probe.nativeSnapshot(id);
+			expect(snapshot.compactions).toEqual(["soft"]);
+			expect(snapshot.failures).toHaveLength(1);
+			expect(snapshot.failures[0]).toContain("session_turn_limit_exceeded");
+			expect(snapshot.answers).toHaveLength(1);
+			expect(snapshot.answers[0]).toContain("Recovered turn-");
+			expect(snapshot.continuations).toBe(1);
+			await main.focus(snapshot.sessionId, id);
+			expect(main.status).toContain(`Turns ${snapshot.retainedTurns}/100`);
+		}
+		expect(payloads.filter(item => item.body.model === "turn-child")).toHaveLength(2);
+		expect(payloads.filter(item => item.body.model === "turn-nested")).toHaveLength(2);
+		expect(payloads.every(item => !(PAYLOAD_ROUTE in item.body))).toBe(true);
+	}, 15_000);
 	it("routes concurrent main, worker and nested requests through the newest hook with actual role-specific windows", async () => {
 		serve = () => Response.json({ error: { message: "local overloaded upstream" } }, {
 			status: 503, headers: { "retry-after": "3600" },

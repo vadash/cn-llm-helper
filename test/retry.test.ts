@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import type { AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, DiscardedAttemptReason, Model, ProviderRetry, StreamOptions } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/register-builtins";
-import { createRetryStream, hasRetryTag } from "../src/retry";
+import { createRetryStream } from "../src/retry";
+import { hasRetryTag, hasTurnTag, isRetryModel, isTurnModel, isTurnLimitError } from "../src/protection";
 import { getState, PAYLOAD_ROUTE, type RequestRoute } from "../src/state";
 import { Clock } from "./clock";
 import { completed, context, frame, http, model, reset, routeOptions, silent, streaming, success, textEvents, Upstream, type UpstreamStep } from "./upstream";
@@ -46,7 +47,7 @@ describe("literal activation and native delegation", () => {
 		expect(hasRetryTag({ name })).toBe(true);
 	});
 
-	test.each(["plain", "anyrouter xingchi", "[INF]", "[Turn100]", "[RetrySoon]", "Retry", "[ Retry ]"])("leaves %s native", async name => {
+	test.each(["plain", "anyrouter xingchi", "[INF]", "[Turn100]", "[RetrySoon]", "Retry", "[ Retry ]"])("leaves ordinary errors for %s native", async name => {
 		const f = fixture([http(400)], { selected: { ...model, name } });
 		const result = await terminal(f, 0);
 		expect(result.errorStatus).toBe(400);
@@ -71,15 +72,15 @@ describe("literal activation and native delegation", () => {
 		expect(clock.pending).toBe(0);
 	});
 
-	test("tagged unsupported transport uses its own native adapter and warns", async () => {
+	test.each(["[Retry]", "[Turn100]", "[retry] [turn100]"])("tagged unsupported transport %s uses its own native adapter and warns", async tags => {
 		const f = fixture([() => new Response("data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } })], {
-			selected: { ...model, api: "openai-completions", name: "Other [Retry]" } as Model,
+			selected: { ...model, api: "openai-completions", name: `Other ${tags}` } as Model,
 			options: { acceptEmptyResponse: true, maxHttpAttempts: 1 },
 		});
 		await terminal(f, 0);
 		expect(f.upstream.requests[0]?.body).toHaveProperty("messages");
 		expect(f.upstream.requests[0]?.body).not.toHaveProperty(PAYLOAD_ROUTE);
-		expect(f.logs.some(log => log.action.includes("requires openai-responses"))).toBe(true);
+		expect(f.logs.some(log => log.action.includes("require openai-responses"))).toBe(true);
 	});
 
 	test.each(["parentSessionId", "forkEffortControls", "anthropicCompaction", "codexCompaction"] as const)("bypasses side routing %s without hiding conversation state", async key => {
@@ -110,6 +111,194 @@ describe("literal activation and native delegation", () => {
 		expect(f.upstream.requests[0]?.headers.get("x-request-test")).toBe("preserved");
 		expect(f.upstream.requests[0]?.body.temperature).toBe(0.25);
 		expect(f.upstream.requests[0]?.body).not.toHaveProperty(PAYLOAD_ROUTE);
+	});
+});
+
+describe("independent turn protection and known-limit precedence", () => {
+	const token = "session_turn_limit_exceeded";
+	const both = { ...model, name: "Sol [rEtRy] [tUrN100]" };
+	const turnOnly = { ...model, name: "Astra [TuRn100]" };
+
+	test.each([
+		["Plain", false, false], ["[Retry]", true, false], ["[Turn100]", false, true],
+		["Sol [RETRY] [turn100]", true, true], ["[INF]", false, false],
+		["[Turn100Soon] [ Retry ]", false, false], ["Turn100", false, false],
+	] as const)("independent literal tags in %s", (name, retry, turn) => {
+		expect(hasRetryTag({ name })).toBe(retry);
+		expect(hasTurnTag({ name })).toBe(turn);
+		for (const api of ["openai-responses", "openai-completions"] as const) {
+			expect(isRetryModel({ name, api })).toBe(retry && api === "openai-responses");
+			expect(isTurnModel({ name, api })).toBe(turn && api === "openai-responses");
+		}
+	});
+
+	test.each([400, 429, 503])("both tags return actual HTTP %i limit rejection without generic patience", async status => {
+		const f = fixture([http(status, undefined, `param=${token}`), success("must not replay")], { selected: both });
+		const result = await terminal(f, 0);
+		expect(result).toMatchObject({ stopReason: "error", errorStatus: status, errorMessage: expect.stringContaining(token) });
+		expect(result.errorInternal).not.toBe(true);
+		expect(AIError.is(result.errorId, AIError.Flag.RetriesExhausted)).toBe(false);
+		expect(f.upstream.requests.map(request => request.at)).toEqual([0]);
+		expect(f.reports).toEqual([]);
+		expect(f.clock.pending).toBe(0);
+	});
+
+	test.each([400, 429, 503])("turn-only bypasses native HTTP %i retries for the known diagnostic", async status => {
+		const f = fixture([http(status, undefined, `param=${token}`), success("must not replay")], {
+			selected: turnOnly, options: { maxHttpAttempts: 4 },
+		});
+		const result = await terminal(f, 0);
+		expect(result).toMatchObject({ stopReason: "error", errorStatus: status, errorMessage: expect.stringContaining(token) });
+		expect(result.errorInternal).not.toBe(true);
+		expect(f.upstream.requests.map(request => request.at)).toEqual([0]);
+		expect(f.reports).toEqual([]);
+		expect(getState(main.sessionId)).toMatchObject({ enabled: false, turnEnabled: true });
+		expect(f.clock.pending).toBe(0);
+	});
+
+	test.each(["message", "code", "param"])("recognizes token in upstream HTTP error.%s", async field => {
+		const f = fixture([() => Response.json({ error: { message: "Provider conversation rejected", [field]: token } }, { status: 400 })], { selected: both });
+		const result = await terminal(f, 0);
+		expect(isTurnLimitError(result)).toBe(true);
+		expect(result.errorStatus).toBe(400);
+		expect(f.upstream.requests).toHaveLength(1);
+		expect(f.reports).toEqual([]);
+	});
+
+	test.each(["response.failed", "error"])("turn-only stops native retry of transient %s with the exact token", async type => {
+		const diagnostic = { code: "server_error", message: `Service unavailable: ${token}` };
+		const event = type === "response.failed"
+			? { type, response: { id: "resp_limit", status: "failed", error: diagnostic } }
+			: { type, error: diagnostic };
+		const f = fixture([() => new Response(frame(event), { headers: { "content-type": "text/event-stream" } }), success("must not replay")], { selected: turnOnly });
+		const result = await terminal(f, 0);
+		expect(result).toMatchObject({ stopReason: "error", errorMessage: expect.stringContaining(token) });
+		expect(result.errorInternal).not.toBe(true);
+		expect(f.upstream.requests).toHaveLength(1);
+		expect(f.reports).toEqual([]);
+		expect(f.clock.pending).toBe(0);
+	});
+
+	test.each(["session_turn_limit_exceeded_extra", "not_session_turn_limit_exceeded", "SESSION_TURN_LIMIT_EXCEEDED", "This conversation has reached 100 model turns"])("does not broaden the exact diagnostic to %s", async diagnostic => {
+		const f = fixture([http(400, undefined, diagnostic), success()], { selected: both });
+		expect((await terminal(f, 10_000)).stopReason).toBe("stop");
+		expect(f.upstream.requests.map(request => request.at)).toEqual([0, 10_000]);
+	});
+
+	test("turn-only retains native stream retry timing for an ordinary transient rejection", async () => {
+		const f = fixture([() => new Response(frame({ type: "response.failed", response: {
+			status: "failed", error: { code: "server_error", message: "Service unavailable" },
+		} }), { headers: { "content-type": "text/event-stream" } }), success()], { selected: turnOnly });
+		expect((await terminal(f, 500)).stopReason).toBe("stop");
+		expect(f.upstream.requests.map(request => request.at)).toEqual([0, 500]);
+		expect(f.reports).toHaveLength(1);
+		expect(f.reports[0]).toMatchObject({ maxAttempts: 2, delayMs: 500 });
+		expect(f.logs.some(log => log.fields?.deadline !== undefined)).toBe(false);
+		expect(f.clock.pending).toBe(0);
+	});
+
+	test("turn-only never applies the Retry first-output watchdog", async () => {
+		const clock = new Clock();
+		const controller = new AbortController();
+		const quiet = silent(clock);
+		const f = fixture([quiet.step], { selected: turnOnly, clock, options: { signal: controller.signal } });
+		await clock.advance(180_000);
+		expect(f.stream.done).toBe(false);
+		expect(f.clock.pending).toBe(0);
+		expect(quiet.observation.active).toBe(1);
+		controller.abort(new Error("cancel native turn-only request"));
+		expect((await terminal(f, 0)).stopReason).toBe("aborted");
+		expect(quiet.observation).toEqual({ active: 0, aborted: 1 });
+		expect(f.upstream.requests).toHaveLength(1);
+	});
+
+	test("provider-selected model tags replace activation across native fallback and reentry", async () => {
+		const f = fixture([success()], { selected: both });
+		await terminal(f, 0);
+		for (const [selected, enabled, turnEnabled] of [
+			[turnOnly, false, true], [model, true, false], [{ ...model, name: "Plain" }, false, false], [both, true, true],
+		] as const) {
+			const upstream = new Upstream(f.clock, [success()]);
+			const result = f.hook(selected, context, routeOptions(main, upstream.fetch)).result();
+			await f.clock.advance(0);
+			expect((await result).stopReason).toBe("stop");
+			expect(getState(main.sessionId)).toMatchObject({ enabled, turnEnabled });
+		}
+	});
+
+	test("known-limit diagnostics remain native while logs omit provider text and secrets", async () => {
+		const detail = `${token} PRIVATE_TEXT https://user:password@example.test/private?token=SECRET`;
+		const f = fixture([http(400, undefined, detail)], { selected: both });
+		const result = await terminal(f, 0);
+		expect(result.errorMessage).toContain(detail);
+		const diagnostics = JSON.stringify([f.logs, f.reports]);
+		for (const secret of ["PRIVATE_TEXT", "password@example", "SECRET"]) expect(diagnostics).not.toContain(secret);
+		expect(f.logs.some(log => log.action.endsWith("turn limit rejected") && log.fields?.status === 400)).toBe(true);
+	});
+
+	test("known-limit override preserves native special-error classification", async () => {
+		const f = fixture([http(400, undefined, `maximum context length exceeded (${token})`)], { selected: both });
+		const result = await terminal(f, 0);
+		expect(result.errorStatus).toBe(400);
+		expect(AIError.is(result.errorId, AIError.Flag.ContextOverflow)).toBe(true);
+		expect(AIError.is(result.errorId, AIError.Flag.RetriesExhausted)).toBe(false);
+		expect(f.upstream.requests).toHaveLength(1);
+	});
+
+	test("Retry-only still treats the exact limit as an ordinary generic failure", async () => {
+		const f = fixture([http(400, undefined, token), success()]);
+		expect((await terminal(f, 10_000)).stopReason).toBe("stop");
+		expect(f.upstream.requests.map(request => request.at)).toEqual([0, 10_000]);
+	});
+
+	test.each([main, child])("both tags preserve the ordinary fixed $kind deadline", async route => {
+		const f = fixture([http(429), http(503), reset(), http(401)], { selected: both, route, repeat: http(504) });
+		const window = route.kind === "main" ? 600_000 : 300_000;
+		const result = await terminal(f, window);
+		expect(result.errorStatus).toBe(504);
+		expect(AIError.is(result.errorId, AIError.Flag.RetriesExhausted)).toBe(true);
+		expect(f.logs.filter(log => log.fields?.deadline).every(log => log.fields?.deadline === window)).toBe(true);
+		expect(f.clock.pending).toBe(0);
+	});
+
+	test("caller cancellation wins over a concurrently returned known rejection", async () => {
+		const controller = new AbortController();
+		const f = fixture([request => { controller.abort(new Error("parent cancelled")); return http(400, undefined, token)(request); }], {
+			selected: both, options: { signal: controller.signal },
+		});
+		const result = await terminal(f, 0);
+		expect(result.stopReason).toBe("aborted");
+		expect(isTurnLimitError(result)).toBe(false);
+		expect(f.upstream.requests).toHaveLength(1);
+		expect(f.clock.pending).toBe(0);
+	});
+
+	test.each(["text", "tool"])("known rejection after committed %s is forwarded without recovery or replay", async kind => {
+		const clock = new Clock();
+		const prefix = kind === "text" ? textEvents("retained").slice(0, 4) : [
+			{ type: "response.output_item.added", item: { type: "function_call", id: "fc_limit", call_id: "call_limit", name: "run", arguments: "" } },
+			{ type: "response.function_call_arguments.delta", item_id: "fc_limit", delta: '{"value":' },
+		];
+		const live = streaming(clock, [{ after: 0, data: prefix.map(frame).join("") }, {
+			after: 1_000, data: frame({ type: "response.failed", response: { status: "failed", error: { code: token, message: "limit rejection" } } }), end: true,
+		}]);
+		const f = fixture([live.step, success("must not replay")], { selected: both, clock });
+		const result = await terminal(f, 1_000);
+		expect(result).toMatchObject({ stopReason: "error", errorMessage: expect.stringContaining(token) });
+		expect(result.content.some(block => block.type === (kind === "text" ? "text" : "toolCall"))).toBe(true);
+		expect(f.upstream.requests).toHaveLength(1);
+		expect(f.reports).toEqual([]);
+		expect(f.clock.pending).toBe(0);
+	});
+
+	test.each(["payload", "response"])("a local %s callback mentioning the token is never maintenance", async where => {
+		const fail = () => { throw new Error(token); };
+		const f = fixture([success()], { selected: both, options: where === "payload" ? { onPayload: fail } : { onResponse: fail } });
+		const result = await terminal(f, 0);
+		expect(result.errorInternal).toBe(true);
+		expect(isTurnLimitError(result)).toBe(false);
+		expect(f.upstream.requests).toHaveLength(where === "payload" ? 0 : 1);
+		expect(f.clock.pending).toBe(0);
 	});
 });
 
