@@ -1,4 +1,6 @@
 import type { AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, RawSseEvent } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { emptyStop, internalFailure } from "./protection";
 
 type Output = Exclude<AssistantMessageEvent, { type: "done" | "error" }>;
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
@@ -18,8 +20,8 @@ export class ResponseBuffer {
 	private invalid?: string;
 	private lastUpdate = -Infinity;
 	bytes = 0;
-	unsafe = false;
-	truncated = false;
+	private unsafe = false;
+	private truncated = false;
 
 	private readonly hostedTools: boolean;
 
@@ -82,7 +84,7 @@ export class ResponseBuffer {
 		return true;
 	}
 
-	validate(result: AssistantMessage): string | undefined {
+	private validate(result: AssistantMessage): string | undefined {
 		if (this.truncated || result.stopReason === "length") {
 			this.truncated = true;
 			return "Buffered response was truncated before completion";
@@ -97,7 +99,27 @@ export class ResponseBuffer {
 		if (calls !== this.completedCalls.size || (calls > 0) !== (result.stopReason === "toolUse")) return "Inconsistent buffered tool calls";
 	}
 
-	release(stream: AssistantMessageEventStream): void {
-		for (const event of this.events) stream.push(event);
+	settle(result: AssistantMessage, stream: AssistantMessageEventStream, acceptEmptyResponse: boolean | undefined,
+		diagnostic: (level: "warn", action: string, failure: AssistantMessage) => void): { result: AssistantMessage; retryable: boolean } {
+		const failed = result.stopReason === "error" || result.stopReason === "aborted";
+		const reason = failed ? undefined : this.validate(result);
+		if (!failed && !reason && !emptyStop(result, acceptEmptyResponse)) {
+			for (const event of this.events) stream.push(event);
+			return { result, retryable: false };
+		}
+
+		const error: AssistantMessage = { ...result, content: [], providerPayload: undefined };
+		if (!failed) {
+			error.stopReason = "error";
+			error.errorMessage = reason ?? "Empty upstream completion";
+			if (!reason) error.errorId = AIError.create(AIError.Flag.EmptyResponse);
+		}
+		if (this.unsafe && error.stopReason === "error" && !error.errorInternal) {
+			diagnostic("warn", "replay blocked after possible provider-side effects", error);
+			// An empty transient error would let OMP replay the hidden operation.
+			error.errorMessage = "Buffered response failed after possible provider-side effects; replay blocked";
+			internalFailure(error);
+		}
+		return { result: error, retryable: error.stopReason === "error" && !error.errorInternal && !this.truncated };
 	}
 }

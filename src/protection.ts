@@ -43,6 +43,19 @@ export function isTurnModel(model: Pick<Model, "name" | "api"> | undefined): boo
 	return model?.api === "openai-responses" && hasTurnTag(model);
 }
 
+export function internalFailure(result: AssistantMessage): AssistantMessage {
+	result.errorInternal = true;
+	result.errorId = undefined;
+	result.errorStatus = undefined;
+	result.errorClassificationMessage = "Local extension failure";
+	return result;
+}
+
+export function emptyStop(result: AssistantMessage, acceptEmptyResponse?: boolean): boolean {
+	return !acceptEmptyResponse && result.stopReason === "stop" && !result.stopDetails
+		&& !result.content.some(block => block.type === "toolCall" || block.type === "image" || (block.type === "text" && /\S/.test(block.text)));
+}
+
 export function isTurnLimitError(message: AssistantMessage): boolean {
 	if (message.stopReason !== "error" || message.errorInternal || message.errorFromAgentLoop) return false;
 	const diagnostic = message.errorClassificationMessage ?? stripRawHttpRequestDiagnostics(message.errorMessage ?? "");

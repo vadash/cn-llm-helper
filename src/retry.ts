@@ -9,7 +9,7 @@ import {
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { ResponseBuffer } from "./buffer";
-import { DELAYS, FIRST_OUTPUT_MS, hasBufferTag, hasRetryTag, hasTurnTag, isBufferModel, isRetryModel, isTurnLimitError, isTurnModel, sanitizedReason, WINDOWS } from "./protection";
+import { DELAYS, emptyStop, FIRST_OUTPUT_MS, hasBufferTag, hasRetryTag, hasTurnTag, internalFailure, isBufferModel, isRetryModel, isTurnLimitError, isTurnModel, sanitizedReason, WINDOWS } from "./protection";
 import { createStatePublisher, PAYLOAD_ROUTE, publishState, type RequestRoute, type RetryState } from "./state";
 
 export interface RetryRuntime {
@@ -27,7 +27,6 @@ const runtime: RetryRuntime = {
 };
 
 type Log = Pick<ExtensionAPI["logger"], "debug" | "warn" | "error">;
-type Terminal = Extract<AssistantMessageEvent, { type: "done" | "error" }>;
 
 async function takeRoute(value: unknown, signal?: AbortSignal): Promise<RequestRoute | undefined> {
 	if (!value || typeof value !== "object") return undefined;
@@ -73,14 +72,6 @@ function message(model: Model, reason: string, partial?: AssistantMessage, abort
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
 		timestamp: Date.now(), ...partial, stopReason: aborted ? "aborted" : "error", errorMessage: reason,
 	};
-}
-
-function internalFailure(result: AssistantMessage): AssistantMessage {
-	result.errorInternal = true;
-	result.errorId = undefined;
-	result.errorStatus = undefined;
-	result.errorClassificationMessage = "Local extension failure";
-	return result;
 }
 
 function meaningful(event: AssistantMessageEvent): boolean {
@@ -345,27 +336,13 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 				armFirstOutput();
 			},
 		});
-		const emptyStop = (result: AssistantMessage) => !options.acceptEmptyResponse && result.stopReason === "stop" && !result.stopDetails
-			&& !result.content.some(block => block.type === "toolCall" || block.type === "image" || (block.type === "text" && /\S/.test(block.text)));
-		const bufferedTerminal = (event: Terminal, pending: ResponseBuffer): Terminal => {
-			const result = event.type === "done" ? event.message : event.error;
-			if (event.type === "done") {
-				const reason = pending.validate(result);
-				if (!reason && !emptyStop(result)) return event;
-				const error = message(model, reason ?? "Empty upstream completion", result);
-				error.content = [];
-				error.providerPayload = undefined;
-				if (!reason) error.errorId = AIError.create(AIError.Flag.EmptyResponse);
-				return { type: "error", reason: "error", error };
-			}
-			return { ...event, error: { ...result, content: [], providerPayload: undefined } };
-		};
-		const consume = async (source: AssistantMessageEventStream, signal: AbortSignal): Promise<Terminal | undefined> => {
+		const consume = async (source: AssistantMessageEventStream, signal: AbortSignal): Promise<AssistantMessage | undefined> => {
 			let active = true;
 			const read = async () => {
 				for await (const event of source) {
 					if (!active) return;
-					if (event.type === "done" || event.type === "error") return buffer ? bufferedTerminal(event, buffer) : event;
+					if (event.type === "done") return event.message;
+					if (event.type === "error") return event.error;
 					if (meaningful(event)) {
 						clearFirstOutput();
 						if (!buffer) committed = true;
@@ -385,11 +362,22 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 			try { return await abortable(read(), signal); }
 			finally { active = false; }
 		};
-		const finish = (result: AssistantMessage) => {
-			if (buffer?.unsafe && result.stopReason === "error" && !result.errorInternal) {
-				diagnostic("warn", "replay blocked after possible provider-side effects", result);
-				// An empty error with a transient classification would let OMP replay the hidden operation.
-				result = internalFailure(message(model, "Buffered response failed after possible provider-side effects; replay blocked", result));
+		const settle = (result: AssistantMessage, allowRetry = false): AssistantMessage | undefined => {
+			const delivery = buffer?.settle(result, outer, options.acceptEmptyResponse, diagnostic);
+			buffer = undefined;
+			if (delivery) result = delivery.result;
+			if (canInterceptTurnLimit() && isTurnLimitError(result)) {
+				diagnostic("warn", "turn limit rejected", result);
+			} else if (allowRetry && !localFailed && !committed && upstreamStarted) {
+				if (delivery ? delivery.retryable : result.stopReason === "error") return result;
+				if (!delivery && emptyStop(result, options.acceptEmptyResponse)) {
+					const failure = message(model, "Empty upstream completion", result);
+					failure.errorId = AIError.create(AIError.Flag.EmptyResponse);
+					return failure;
+				}
+			}
+			if (failures && result.stopReason !== "error" && result.stopReason !== "aborted") {
+				diagnostic("debug", "recovered"); report("Retry recovered", 0);
 			}
 			if (route && !side && (protectedRequest || turnModel || bufferModel)) {
 				diagnostic("debug", "terminal", result, {
@@ -399,7 +387,6 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 					hasToolCalls: result.content.some(block => block.type === "toolCall"),
 				});
 			}
-			if (result.stopReason !== "aborted" && result.stopReason !== "error") buffer?.release(outer);
 			outer.push(result.stopReason === "aborted" || result.stopReason === "error"
 				? { type: "error", reason: result.stopReason, error: result }
 				: { type: "done", reason: result.stopReason, message: result });
@@ -410,12 +397,8 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 				if (caller?.aborted) throw caller.reason;
 				const discovery = await consume(nativeStream(model, context, { ...base, signal: lifetime }), lifetime);
 				if (!protectedRequest || localFailed) {
-					if (discovery) {
-						const result = discovery.type === "done" ? discovery.message : discovery.error;
-						if (localFailed) internalFailure(result);
-						if (canInterceptTurnLimit() && isTurnLimitError(result)) diagnostic("warn", "turn limit rejected", result);
-						finish(result);
-					} else throw new Error("Native stream ended without a result");
+					if (!discovery) throw new Error("Native stream ended without a result");
+					settle(localFailed ? internalFailure(discovery) : discovery);
 					return;
 				}
 				while (true) {
@@ -425,38 +408,23 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 					attemptAbort = new AbortController();
 					const signal = AbortSignal.any([lifetime, attemptAbort.signal]);
 					armFirstOutput();
-					let terminal: Terminal | undefined;
-					try { terminal = await consume(nativeStream(model, context, protectedOptions(signal)), signal); }
+					let result: AssistantMessage | undefined;
+					try { result = await consume(nativeStream(model, context, protectedOptions(signal)), signal); }
 					catch (error) {
 						if (caller?.aborted || deadlineAbort.signal.aborted) throw error;
 						if (error !== watchdog) throw error;
-						const failure = message(model, watchdog.message, partial ?? lastFailure);
-						failure.errorId = AIError.create(AIError.Flag.Timeout, AIError.Flag.Transient);
-						terminal = { type: "error", reason: "error", error: failure };
+						result = message(model, watchdog.message, partial ?? lastFailure);
+						result.errorId = AIError.create(AIError.Flag.Timeout, AIError.Flag.Transient);
 					} finally { clearFirstOutput(); }
 					if (caller?.aborted || deadlineAbort.signal.aborted) throw lifetime.reason;
-					if (!terminal) throw new Error("Native stream ended without a result");
-					const result = terminal.type === "done" ? terminal.message : terminal.error;
-					const empty = terminal.type === "done" && emptyStop(result);
-					if (localFailed || committed || !upstreamStarted || result.stopReason === "aborted" || (!empty && terminal.type === "done")
-						|| buffer?.unsafe || buffer?.truncated || (buffer && result.errorInternal)) {
-						if (localFailed) internalFailure(result);
-						if (failures && terminal.type === "done" && !empty) { diagnostic("debug", "recovered"); report("Retry recovered", 0); }
-						finish(result);
-						return;
-					}
-					if (turnModel && isTurnLimitError(result)) {
-						diagnostic("warn", "turn limit rejected", result);
-						finish(result);
-						return;
-					}
-					const failure = empty ? message(model, "Empty upstream completion", result) : result;
-					if (empty) failure.errorId = AIError.create(AIError.Flag.EmptyResponse);
-					buffer = undefined;
+					if (!result) throw new Error("Native stream ended without a result");
+					const failure = settle(localFailed ? internalFailure(result) : result, true);
+					if (!failure) return;
+					if (bufferModel) result = failure;
 					await wait(failure, lifetime);
 					try {
 						if (result.usage.totalTokens > 0 || result.usage.aiu !== undefined)
-							options.onDiscardedAttempt?.(result, empty || AIError.is(failure.errorId, AIError.Flag.EmptyResponse) ? "empty-completion" : "provider-error");
+							options.onDiscardedAttempt?.(result, AIError.is(failure.errorId, AIError.Flag.EmptyResponse) ? "empty-completion" : "provider-error");
 					} catch {}
 				}
 			} catch (error) {
@@ -464,18 +432,18 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 					const cancellation = caller?.aborted ? caller : stop.signal;
 					const result = message(model, AIError.callerAbortReason(cancellation) ?? "Request was aborted", partial, true);
 					result.errorId = AIError.classify(cancellation.reason) || AIError.create(AIError.Flag.Abort);
-					diagnostic("debug", "cancelled", result); report("Retry cancelled", 0, result); finish(result);
+					diagnostic("debug", "cancelled", result); report("Retry cancelled", 0, result); settle(result);
 				} else if (deadlineAbort.signal.aborted && !committed) {
 					const result = { ...(lastFailure ?? message(model, expired.message)), stopReason: "error" as const };
 					result.errorId = AIError.addFlag(result.errorId, AIError.Flag.RetriesExhausted);
-					diagnostic("error", "exhausted", result); report(`Retry exhausted: ${result.errorMessage}`, 0, result); finish(result);
+					diagnostic("error", "exhausted", result); report(`Retry exhausted: ${result.errorMessage}`, 0, result); settle(result);
 				} else if (deadlineAbort.signal.aborted && committed) {
 					const result = message(model, "Upstream recovery deadline reached after partial output", partial);
 					result.errorId = AIError.create(AIError.Flag.Timeout, AIError.Flag.Transient);
-					diagnostic("warn", "partial response stopped", result); finish(result);
+					diagnostic("warn", "partial response stopped", result); settle(result);
 				} else {
 					const result = internalFailure(message(model, error instanceof Error ? error.message : String(error), partial));
-					diagnostic("error", "local failure", result); finish(result);
+					diagnostic("error", "local failure", result); settle(result);
 				}
 			} finally {
 				clearFirstOutput();
