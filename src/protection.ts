@@ -56,8 +56,13 @@ export function emptyStop(result: AssistantMessage, acceptEmptyResponse?: boolea
 		&& !result.content.some(block => block.type === "toolCall" || block.type === "image" || (block.type === "text" && /\S/.test(block.text)));
 }
 
-export function isTurnLimitError(message: AssistantMessage): boolean {
-	if (message.stopReason !== "error" || message.errorInternal || message.errorFromAgentLoop) return false;
-	const diagnostic = message.errorClassificationMessage ?? stripRawHttpRequestDiagnostics(message.errorMessage ?? "");
+export function isTurnLimitError(error: AssistantMessage | string): boolean {
+	let diagnostic: string;
+	if (typeof error === "string") {
+		diagnostic = stripRawHttpRequestDiagnostics(error);
+	} else {
+		if (error.stopReason !== "error" || error.errorInternal || error.errorFromAgentLoop) return false;
+		diagnostic = error.errorClassificationMessage ?? stripRawHttpRequestDiagnostics(error.errorMessage ?? "");
+	}
 	return /(?<![\w])session_turn_limit_exceeded(?![\w])/.test(diagnostic);
 }

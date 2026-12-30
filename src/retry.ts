@@ -182,7 +182,7 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 					const response = await (options.fetch ?? fetch)(input, init);
 					if (!response.ok && canInterceptTurnLimit()) {
 						const diagnostic = await abortable(response.clone().text(), lifetime);
-						if (isTurnLimitError(message(model, diagnostic))) {
+						if (isTurnLimitError(diagnostic)) {
 							const headers = new Headers(response.headers);
 							// Native transport retries run before lifecycle recovery. Preserve the rejection while vetoing only its replay.
 							headers.set("x-should-retry", "false");
@@ -198,7 +198,7 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 			},
 			onProviderRetry: (retry, selected) => {
 				if (localFailed) return;
-				if (canInterceptTurnLimit() && isTurnLimitError(message(model, retry.reason ?? ""))) {
+				if (retry.reason && canInterceptTurnLimit() && isTurnLimitError(retry.reason)) {
 					nativeTurnLimit = retry;
 					return;
 				}
