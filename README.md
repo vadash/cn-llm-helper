@@ -1,16 +1,24 @@
-OMP extension for independent **`[Retry]`** bounded retries and **`[Turn100]`** conversation-limit protection. Tags match literal bracketed **display-name** text case-insensitively. Only `openai-responses` is protected, including Sol and Astra on Anyrouter, Xingchi and such
+OMP extension for `openai-responses` models, including Sol and Astra on Anyrouter and Xingchi.
 
 ## Install
+
+Disable `anyrouter-helper` and `xingchi-helper` first if installed.
 
 ```sh
 omp install https://github.com/vadash/cn-llm-helper
 ```
 
-## Model setup and independent tags
+## Model setup
 
-In your own model configuration, choose the protections through the display name and specify the separate summarizer
+Add either or both tags to the model’s `name` in `models.yml` (case-insensitive):
+
+- `[Retry]` retries for up to 10 minutes after the first failure (5 for subagents).
+- `[Turn100]` compacts at 95 retained assistant responses to avoid the 100-turn limit.
+
+Set `compactionModel` as shown on each tagged model. Leave the summarizer **untagged**.
 
 ```yaml
+providers:
   xingchi-1:
     baseUrl: "https://api.xingchiapi.com/v1"
     api: openai-responses
@@ -33,5 +41,3 @@ In your own model configuration, choose the protections through the display name
       remoteCompaction:
         enabled: true
 ```
-
-Every protected model must use the separate, compaction model or expect more bugs
