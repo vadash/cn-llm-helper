@@ -9,22 +9,9 @@ import {
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { ResponseBuffer } from "./buffer";
-import { DELAYS, emptyStop, FIRST_OUTPUT_MS, hasBufferTag, hasRetryTag, hasTurnTag, internalFailure, isBufferModel, isRetryModel, isTurnLimitError, isTurnModel, sanitizedReason, WINDOWS } from "./protection";
+import { emptyStop, hasBufferTag, hasRetryTag, hasTurnTag, internalFailure, isBufferModel, isRetryModel, isTurnLimitError, isTurnModel, sanitizedReason } from "./protection";
 import { PAYLOAD_ROUTE, publishState, type RequestRoute, RequestStatus } from "./state";
-
-export interface RetryRuntime {
-	now(): number;
-	random(): number;
-	setTimeout(callback: () => void, delayMs: number): ReturnType<typeof setTimeout>;
-	clearTimeout(timer: ReturnType<typeof setTimeout>): void;
-}
-
-const runtime: RetryRuntime = {
-	now: () => Date.now(),
-	random: () => Math.random(),
-	setTimeout: (callback, delay) => setTimeout(callback, delay),
-	clearTimeout: timer => clearTimeout(timer),
-};
+import { abortable, type RetryRuntime, RetryTiming, runtime, sleep } from "./timing";
 
 type Log = Pick<ExtensionAPI["logger"], "debug" | "warn" | "error">;
 
@@ -83,29 +70,6 @@ function meaningful(event: AssistantMessageEvent): boolean {
 	}
 }
 
-function serverWait(headers: Headers | undefined, now: number): number {
-	if (!headers) return 0;
-	let wait = 0;
-	const ms = headers.get("retry-after-ms")?.trim();
-	if (ms && /^\d+(?:\.\d+)?$/.test(ms)) wait = Number(ms);
-	const seconds = headers.get("retry-after")?.trim();
-	if (seconds) {
-		const delay = /^\d+(?:\.\d+)?$/.test(seconds) ? Number(seconds) * 1000
-			: /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)/i.test(seconds) ? Date.parse(seconds) - now : 0;
-		if (Number.isFinite(delay)) wait = Math.max(wait, delay);
-	}
-	return Number.isFinite(wait) ? Math.max(0, wait) : 0;
-}
-
-async function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-	if (signal.aborted) throw signal.reason;
-	const gate = Promise.withResolvers<T>();
-	const abort = () => gate.reject(signal.reason);
-	signal.addEventListener("abort", abort, { once: true });
-	try { return await Promise.race([promise, gate.promise]); }
-	finally { signal.removeEventListener("abort", abort); }
-}
-
 export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNullable<ProviderHooks["stream"]> {
 	return (model, context, options = {}) => {
 		const side = options.parentSessionId !== undefined || options.forkEffortControls === true
@@ -138,23 +102,16 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 				}
 			}
 		};
-		const deadlineAbort = new AbortController();
 		const caller = options.signal;
-		const lifetime = AbortSignal.any([stop.signal, deadlineAbort.signal, ...(caller ? [caller] : [])]);
+		const lifetime = caller ? AbortSignal.any([stop.signal, caller]) : stop.signal;
 		const reroute = new Error("cn-llm-helper protected pre-send dispatch");
-		const watchdog = new Error("Upstream produced no meaningful output within 180000ms");
-		const expired = new Error("Retry recovery deadline reached");
 		let route: RequestRoute | undefined;
 		const status = new RequestStatus();
-		let protectedRequest = false;
+		let recovery: RetryTiming | undefined;
 		let preparedPayload: unknown;
 		let usePreparedPayload = false;
 		let localFailed = false;
 		let localError: unknown;
-		let deadline: number | undefined;
-		let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-		let firstOutputTimer: ReturnType<typeof setTimeout> | undefined;
-		let failures = 0;
 		let attempts = 0;
 		let committed = false;
 		let buffer: ResponseBuffer | undefined;
@@ -162,7 +119,6 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 		let lastFailure: AssistantMessage | undefined;
 		let headers: Headers | undefined;
 		let upstreamStarted = false;
-		let attemptAbort: AbortController | undefined;
 		let nativeRetry: ProviderRetry | undefined;
 		let nativeTurnLimit: ProviderRetry | undefined;
 
@@ -170,46 +126,21 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 			log[level](`cn-llm-helper: ${action}`, {
 				sessionId: route?.sessionId, agentId: route?.agentId, requestId: options.sessionId,
 				attempt: attempts, status: failure?.errorStatus, reason: sanitizedReason(failure?.errorMessage),
-				deadline, ...extra,
+				deadline: recovery?.deadline, ...extra,
 			});
 		};
 		const report = (reason: string, delayMs: number, failure = lastFailure) => {
 			try { options.onProviderRetry?.({ at: time.now(), attempt: Math.max(1, attempts),
 				status: failure?.errorStatus, reason: sanitizedReason(reason), delayMs }, model); } catch {}
 		};
-		const clearFirstOutput = () => {
-			if (firstOutputTimer !== undefined) time.clearTimeout(firstOutputTimer);
-			firstOutputTimer = undefined;
-		};
-		const armFirstOutput = () => {
-			clearFirstOutput();
-			if (!committed) firstOutputTimer = time.setTimeout(() => attemptAbort?.abort(watchdog), FIRST_OUTPUT_MS);
-		};
-		const startEpisode = () => {
-			if (deadline !== undefined || !route || committed) return;
-			deadline = time.now() + WINDOWS[route.kind];
-			deadlineTimer = time.setTimeout(() => deadlineAbort.abort(expired), deadline - time.now());
-		};
-		const sleep = async (delay: number, signal: AbortSignal) => {
-			const gate = Promise.withResolvers<void>();
-			const timer = time.setTimeout(gate.resolve, delay);
-			try { await abortable(gate.promise, signal); }
-			finally { time.clearTimeout(timer); }
-		};
-		const wait = async (failure: AssistantMessage, signal: AbortSignal) => {
+		const wait = async (timing: RetryTiming, failure: AssistantMessage, signal: AbortSignal) => {
 			lastFailure = failure;
-			startEpisode();
-			clearFirstOutput();
-			const baseDelay = DELAYS[Math.min(failures++, DELAYS.length - 1)]!;
-			const local = baseDelay + (time.random() * 2 - 1) * (baseDelay * 0.2);
-			const delay = Math.max(local, serverWait(headers, time.now()));
-			const nextRetryAt = time.now() + delay;
-			status.progress({ phase: "waiting", attempt: failures, nextRetryAt, deadline });
-			diagnostic("warn", "waiting", failure, { nextRetryAt });
-			report(failure.errorMessage ?? "Upstream failure", delay, failure);
-			await sleep(Math.min(delay, Math.max(0, deadline! - time.now())), signal);
-			if (time.now() >= deadline!) { deadlineAbort.abort(expired); throw expired; }
-			status.progress({ phase: "requesting", attempt: failures, deadline });
+			await timing.wait(headers, signal, (delay, nextRetryAt) => {
+				status.progress({ phase: "waiting", attempt: timing.failures, nextRetryAt, deadline: timing.deadline });
+				diagnostic("warn", "waiting", failure, { nextRetryAt });
+				report(failure.errorMessage ?? "Upstream failure", delay, failure);
+			});
+			status.progress({ phase: "requesting", attempt: timing.failures, deadline: timing.deadline });
 			diagnostic("debug", "requesting", failure);
 			report("Retry requesting", 0, failure);
 		};
@@ -223,22 +154,23 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 				}
 				catch (error) { localFailed = true; localError = error; throw error; }
 			}
-			if (signal?.aborted || lifetime.aborted) throw signal?.reason ?? lifetime.reason;
+			const active = recovery?.signal ?? lifetime;
+			if (signal?.aborted || active.aborted) throw signal?.reason ?? active.reason;
 			try { route = await takeRoute(replacement, turnModel && !side ? caller : undefined) ?? route; }
 			catch (error) { localFailed = true; localError = error; throw error; }
 			if (route && !side) status.start(route, protectedModel, turnModel);
-			if (!protectedRequest && protectedModel && !side && route) {
-				protectedRequest = true;
+			if (!recovery && protectedModel && !side && route) {
+				recovery = new RetryTiming(time, route.kind, lifetime);
 				preparedPayload = replacement;
 				usePreparedPayload = true;
 				// register-builtins copies options before the payload callback. Re-dispatch before fetch so unknown routes retain native HTTP budgets.
 				throw reroute;
 			}
-			if (protectedRequest) upstreamStarted = true;
+			if (recovery) upstreamStarted = true;
 			if (bufferModel && route) buffer ??= new ResponseBuffer(time.now(), replacement);
 			return replacement;
 		};
-		const canInterceptTurnLimit = () => turnModel && !side && route !== undefined && !localFailed && !committed && !lifetime.aborted;
+		const canInterceptTurnLimit = () => turnModel && !side && route !== undefined && !localFailed && !committed && !(recovery?.signal ?? lifetime).aborted;
 		const base: StreamOptions = {
 			...options, onPayload: payload,
 			onSseEvent: bufferModel ? (event, selected) => {
@@ -282,13 +214,13 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 						: new AIError.ProviderHttpError(failure.reason!, failure.status);
 				}
 				if (options.providerRetryWait) await options.providerRetryWait(delay, signal);
-				else await sleep(delay, signal ?? lifetime);
+				else await sleep(time, delay, signal ?? lifetime);
 			},
 		};
-		const protectedOptions = (signal: AbortSignal): StreamOptions => ({
+		const protectedOptions = (timing: RetryTiming, signal: AbortSignal): StreamOptions => ({
 			...base, signal, maxHttpAttempts: 1,
 			fetch: (async (input, init) => {
-				armFirstOutput();
+				if (!committed) timing.awaitOutput();
 				upstreamStarted = true;
 				headers = undefined;
 				try {
@@ -297,14 +229,14 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 					if (!response.ok) {
 						lastFailure = message(model, `HTTP ${response.status} ${response.statusText || "upstream request failed"}`);
 						lastFailure.errorStatus = response.status;
-						startEpisode();
+						if (!committed) timing.failed();
 					}
 					return response;
 				} catch (error) {
 					if (!signal.aborted) {
 						lastFailure = message(model, error instanceof Error ? error.message : String(error));
 						lastFailure.errorId = AIError.classify(error) || undefined;
-						startEpisode();
+						if (!committed) timing.failed();
 					}
 					throw error;
 				}
@@ -312,7 +244,7 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 			onProviderRetry: retry => {
 				if (localFailed) return;
 				nativeRetry = retry;
-				startEpisode();
+				if (!committed) timing.failed();
 			},
 			providerRetryWait: async (delay, nativeSignal) => {
 				if (localFailed) throw localError;
@@ -320,15 +252,14 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 				nativeRetry = undefined;
 				const waitSignal = nativeSignal ? AbortSignal.any([signal, nativeSignal]) : signal;
 				if (!retry || committed) {
-					await sleep(delay, waitSignal);
+					await sleep(time, delay, waitSignal);
 					return;
 				}
 				const failure = message(model, retry.reason ?? "Upstream failure");
 				failure.errorStatus = retry.status;
 				if (retry.reason === "empty completion") failure.errorId = AIError.create(AIError.Flag.EmptyResponse);
-				await wait(failure, waitSignal);
+				await wait(timing, failure, waitSignal);
 				attempts++;
-				armFirstOutput();
 			},
 		});
 		const consume = async (source: AssistantMessageEventStream, signal: AbortSignal): Promise<AssistantMessage | undefined> => {
@@ -339,13 +270,13 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 					if (event.type === "done") return event.message;
 					if (event.type === "error") return event.error;
 					if (meaningful(event)) {
-						clearFirstOutput();
+						recovery?.clearWatchdog();
 						if (!buffer) committed = true;
 					}
 					if (buffer && route) {
 						const now = time.now();
 						if (buffer.add(event, now)) status.progress({
-							phase: failures ? "requesting" : "enabled", attempt: failures, deadline,
+							phase: recovery?.failures ? "requesting" : "enabled", attempt: recovery?.failures ?? 0, deadline: recovery?.deadline,
 							buffering: { bytes: buffer.bytes, elapsedMs: now - buffer.started } });
 					} else {
 						partial = event.partial;
@@ -371,10 +302,10 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 					return failure;
 				}
 			}
-			if (failures && result.stopReason !== "error" && result.stopReason !== "aborted") {
+			if (recovery?.failures && result.stopReason !== "error" && result.stopReason !== "aborted") {
 				diagnostic("debug", "recovered"); report("Retry recovered", 0);
 			}
-			if (route && !side && (protectedRequest || turnModel || bufferModel)) {
+			if (route && !side && (recovery || turnModel || bufferModel)) {
 				diagnostic("debug", "terminal", result, {
 					buffered: bufferModel, stopReason: result.stopReason, outputTokens: result.usage.output,
 					hasText: result.content.some(block => block.type === "text" && /\S/.test(block.text)),
@@ -391,7 +322,7 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 			try {
 				if (caller?.aborted) throw caller.reason;
 				const discovery = await consume(nativeStream(model, context, { ...base, signal: lifetime }), lifetime);
-				if (!protectedRequest || localFailed) {
+				if (!recovery || localFailed) {
 					if (!discovery) throw new Error("Native stream ended without a result");
 					settle(localFailed ? internalFailure(discovery) : discovery);
 					return;
@@ -400,23 +331,20 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 					attempts++;
 					upstreamStarted = false;
 					nativeRetry = undefined;
-					attemptAbort = new AbortController();
-					const signal = AbortSignal.any([lifetime, attemptAbort.signal]);
-					armFirstOutput();
+					const signal = recovery.beginAttempt();
 					let result: AssistantMessage | undefined;
-					try { result = await consume(nativeStream(model, context, protectedOptions(signal)), signal); }
+					try { result = await consume(nativeStream(model, context, protectedOptions(recovery, signal)), signal); }
 					catch (error) {
-						if (caller?.aborted || deadlineAbort.signal.aborted) throw error;
-						if (error !== watchdog) throw error;
-						result = message(model, watchdog.message, partial ?? lastFailure);
+						if (recovery.signal.aborted || error !== recovery.watchdog) throw error;
+						result = message(model, recovery.watchdog.message, partial ?? lastFailure);
 						result.errorId = AIError.create(AIError.Flag.Timeout, AIError.Flag.Transient);
-					} finally { clearFirstOutput(); }
-					if (caller?.aborted || deadlineAbort.signal.aborted) throw lifetime.reason;
+					} finally { recovery.endAttempt(); }
+					recovery.signal.throwIfAborted();
 					if (!result) throw new Error("Native stream ended without a result");
 					const failure = settle(localFailed ? internalFailure(result) : result, true);
 					if (!failure) return;
 					if (bufferModel) result = failure;
-					await wait(failure, lifetime);
+					await wait(recovery, failure, recovery.signal);
 					try {
 						if (result.usage.totalTokens > 0 || result.usage.aiu !== undefined)
 							options.onDiscardedAttempt?.(result, AIError.is(failure.errorId, AIError.Flag.EmptyResponse) ? "empty-completion" : "provider-error");
@@ -428,11 +356,11 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 					const result = message(model, AIError.callerAbortReason(cancellation) ?? "Request was aborted", partial, true);
 					result.errorId = AIError.classify(cancellation.reason) || AIError.create(AIError.Flag.Abort);
 					diagnostic("debug", "cancelled", result); report("Retry cancelled", 0, result); settle(result);
-				} else if (deadlineAbort.signal.aborted && !committed) {
-					const result = { ...(lastFailure ?? message(model, expired.message)), stopReason: "error" as const };
+				} else if (recovery?.expired && !committed) {
+					const result = { ...(lastFailure ?? message(model, recovery.signal.reason.message)), stopReason: "error" as const };
 					result.errorId = AIError.addFlag(result.errorId, AIError.Flag.RetriesExhausted);
 					diagnostic("error", "exhausted", result); report(`Retry exhausted: ${result.errorMessage}`, 0, result); settle(result);
-				} else if (deadlineAbort.signal.aborted && committed) {
+				} else if (recovery?.expired) {
 					const result = message(model, "Upstream recovery deadline reached after partial output", partial);
 					result.errorId = AIError.create(AIError.Flag.Timeout, AIError.Flag.Transient);
 					diagnostic("warn", "partial response stopped", result); settle(result);
@@ -441,8 +369,7 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 					diagnostic("error", "local failure", result); settle(result);
 				}
 			} finally {
-				clearFirstOutput();
-				if (deadlineTimer !== undefined) time.clearTimeout(deadlineTimer);
+				recovery?.close();
 				stop.abort();
 				status.finish();
 			}

@@ -1,6 +1,4 @@
-import type { RetryRuntime } from "../src/retry";
-
-type Timer = ReturnType<typeof setTimeout>;
+import type { RetryRuntime, Timer } from "../src/timing";
 
 export class Clock implements RetryRuntime {
 	private time: number;
