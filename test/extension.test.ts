@@ -381,9 +381,9 @@ describe("main-owned focused status", () => {
 		await main.focus(sibling, "child-b");
 		const siblingResult = request(sibling, tagged!).result();
 		await main.waitStatus(text => text?.includes(" at ") === true);
+		await first.runner.emit({ type: "session_shutdown" });
 		cancellation.abort();
 		expect((await firstResult).stopReason).toBe("aborted");
-		await first.runner.emit({ type: "session_shutdown" });
 		expect(main.status).toBe("Retry 1 at 14:32 · Retry window ends 14:36");
 		await main.focus(first, "child-a");
 		expect(main.status).toBeUndefined();

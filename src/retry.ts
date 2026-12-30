@@ -8,7 +8,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/register-builtins";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { PAYLOAD_ROUTE, publishState, type RequestRoute } from "./state";
+import { createStatePublisher, PAYLOAD_ROUTE, publishState, type RequestRoute, type RetryState } from "./state";
 
 const FIRST_OUTPUT_MS = 180_000;
 export const WINDOWS = { main: 600_000, sub: 300_000 } as const;
@@ -171,6 +171,7 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 		const watchdog = new Error("Upstream produced no meaningful output within 180000ms");
 		const expired = new Error("Retry recovery deadline reached");
 		let route: RequestRoute | undefined;
+		let updateState: ((state: RetryState) => void) | undefined;
 		let protectedRequest = false;
 		let preparedPayload: unknown;
 		let usePreparedPayload = false;
@@ -190,7 +191,7 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 		let nativeRetry: ProviderRetry | undefined;
 
 		const normal = () => {
-			if (route && !side) publishState({ route, enabled: protectedRequest, phase: "enabled" });
+			if (route && !side) updateState?.({ route, enabled: protectedRequest, phase: "enabled" });
 		};
 		const diagnostic = (level: keyof Log, action: string, failure?: AssistantMessage, extra: Record<string, unknown> = {}) => {
 			log[level](`cn-llm-helper: ${action}`, {
@@ -230,12 +231,12 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 			const local = baseDelay + (time.random() * 2 - 1) * (baseDelay * 0.2);
 			const delay = Math.max(local, serverWait(headers, time.now()));
 			const nextRetryAt = time.now() + delay;
-			publishState({ route: route!, enabled: true, phase: "waiting", attempt: failures, nextRetryAt, deadline });
+			updateState?.({ route: route!, enabled: true, phase: "waiting", attempt: failures, nextRetryAt, deadline });
 			diagnostic("warn", "waiting", failure, { nextRetryAt });
 			report(failure.errorMessage ?? "Upstream failure", delay, failure);
 			await sleep(Math.min(delay, Math.max(0, deadline! - time.now())), signal);
 			if (time.now() >= deadline!) { deadlineAbort.abort(expired); throw expired; }
-			publishState({ route: route!, enabled: true, phase: "requesting", attempt: failures, deadline });
+			updateState?.({ route: route!, enabled: true, phase: "requesting", attempt: failures, deadline });
 			diagnostic("debug", "requesting", failure);
 			report("Retry requesting", 0, failure);
 		};
@@ -251,6 +252,7 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 			}
 			if (signal?.aborted || lifetime.aborted) throw signal?.reason ?? lifetime.reason;
 			route = takeRoute(replacement) ?? route;
+			if (route && !side) updateState ??= createStatePublisher({ route, enabled: protectedModel, phase: "enabled" });
 			if (!protectedRequest && protectedModel && !side && route) {
 				protectedRequest = true;
 				preparedPayload = replacement;

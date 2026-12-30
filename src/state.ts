@@ -15,12 +15,22 @@ export type RetryState = {
 	deadline?: number;
 };
 
-const states = new Map<string, RetryState>();
+const states = new Map<string, { state: RetryState }>();
 const listeners = new Set<() => void>();
 
 export function publishState(state: RetryState): void {
-	states.set(state.route.sessionId, state);
+	const entry = states.get(state.route.sessionId);
+	if (entry) entry.state = state;
+	else states.set(state.route.sessionId, { state });
 	for (const listener of listeners) listener();
+}
+
+export function createStatePublisher(initial: RetryState): (state: RetryState) => void {
+	publishState(initial);
+	const entry = states.get(initial.route.sessionId)!;
+	return state => {
+		if (states.get(initial.route.sessionId) === entry) publishState(state);
+	};
 }
 
 export function forgetState(sessionId: string): void {
@@ -35,5 +45,5 @@ export function subscribeState(listener: () => void): () => void {
 }
 
 export function getState(sessionId: string): RetryState | undefined {
-	return states.get(sessionId);
+	return states.get(sessionId)?.state;
 }

@@ -79,8 +79,8 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 
 	function release(): void {
 		if (sessionId === undefined) return;
-		if (isMainThread) forgetState(sessionId);
-		else pi.events.emit(STATE_CHANNEL, { sessionId });
+		forgetState(sessionId);
+		if (!isMainThread) pi.events.emit(STATE_CHANNEL, { sessionId });
 		sessionId = undefined;
 	}
 

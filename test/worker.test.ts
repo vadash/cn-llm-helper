@@ -299,14 +299,23 @@ describe("native worker mirror and plugin lifecycle", () => {
 	it("clears shutdown worker state across the bus and keeps the main hook usable for a replacement", async () => {
 		const childId = await bridge!.probe.open(registry, bus, root, "worker-a", 1, provider, "child");
 		const siblingId = await bridge!.probe.open(registry, bus, root, "sibling", 1, provider, "sibling");
+		installClock();
+		serve = () => Response.json({ error: { message: "busy before shutdown" } }, { status: 503 });
+		const parent = new AbortController();
+		const pending = request("worker-a", "child", { signal: parent.signal });
 		await main.focus(childId, "worker-a");
-		await main.waitStatus(text => text === "Retries enabled · 5 min limit");
+		await main.waitStatus(text => text?.includes(" at ") === true);
 		await bridge!.probe.shutdown();
 		await main.waitStatus(text => text === undefined);
+		parent.abort();
+		expect((await pending).stopReason).toBe("aborted");
+		await main.focus(childId, "worker-a");
+		expect(main.status).toBeUndefined();
 		await main.focus(siblingId, "sibling");
 		expect(main.status).toBeUndefined();
 		await main.focus(main.manager.getSessionId());
 		expect(main.status).toBe("Retries enabled · 10 min limit");
+		serve = () => success();
 		const replacement = await bridge!.probe.open(registry, bus, root, "worker-a", 1, provider, "child");
 		await main.focus(childId, "worker-a");
 		expect(main.status).toBeUndefined();
