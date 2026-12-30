@@ -27,6 +27,14 @@ export function isRetryModel(model: Pick<Model, "name" | "api"> | undefined): bo
 	return model?.api === "openai-responses" && hasRetryTag(model);
 }
 
+export function hasBufferTag(model: Pick<Model, "name">): boolean {
+	return /\[buffer\]/i.test(model.name);
+}
+
+export function isBufferModel(model: Pick<Model, "name" | "api"> | undefined): boolean {
+	return model?.api === "openai-responses" && hasBufferTag(model);
+}
+
 export function hasTurnTag(model: Pick<Model, "name">): boolean {
 	return /\[turn100\]/i.test(model.name);
 }

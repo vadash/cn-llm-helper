@@ -13,6 +13,7 @@ export type RetryState = {
 	attempt?: number;
 	nextRetryAt?: number;
 	deadline?: number;
+	buffering?: { elapsedMs: number; bytes: number };
 	turnEnabled?: boolean;
 	turns?: number;
 	pendingRefresh?: boolean;

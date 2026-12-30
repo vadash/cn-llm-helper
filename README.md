@@ -10,10 +10,11 @@ omp install https://github.com/vadash/cn-llm-helper
 
 ## Model setup
 
-Add either or both tags to the model’s `name` in `models.yml` (case-insensitive):
+Add tags to the model’s `name` in `models.yml` (case-insensitive):
 
 - `[Retry]` retries for up to 10 minutes after the first failure (5 for subagents).
 - `[Turn100]` compacts at 95 retained assistant responses to avoid the 100-turn limit.
+- `[Buffer]` holds each response until it validates. The footer shows elapsed time and received size instead of live output. Combine with `[Retry]` to retry interrupted text, thinking or local tool calls before delivery. Alone it keeps native retries. Truncation, possible remote effects on failure, or exceeding 8 MiB of output or 131,072 events stops delivery. A valid text answer still ends the turn normally.
 
 Set `compactionModel` as shown on each tagged model. Leave the summarizer **untagged**.
 
@@ -26,7 +27,7 @@ providers:
     models:
     - id: "gpt-6.3-astra"
       input: [ "text", "image" ]
-      name: "gpt-6.3-astra @ xingchi [Retry] [Turn100]"
+      name: "gpt-6.3-astra @ xingchi [Retry] [Turn100] [Buffer]"
       compactionModel: opencode-go/deepseek-v4.1-flash:high
       reasoning: true
       thinking:

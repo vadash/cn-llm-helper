@@ -22,6 +22,37 @@ function afterAssistant(fixture: { session: AgentSession }, predicate: (message:
 }
 
 describe("real AgentSession recovery with the bounded native Responses plugin", () => {
+	test("buffered retry executes only the accepted tool and continues to the final response", async () => {
+		const effects: string[] = [];
+		const parameters = schema({ value: "string" });
+		const tool: AgentTool<typeof parameters> = {
+			name: "record", label: "Record", description: "Record a local effect", parameters,
+			async execute(_id, params) {
+				effects.push(params.value);
+				return { content: [{ type: "text", text: "Recorded" }], details: {} };
+			},
+		};
+		const response = (value: string, complete: boolean) => () => {
+			const item = { type: "function_call", id: `fc_${value}`, call_id: `call_${value}`, name: "record", arguments: JSON.stringify({ value }), status: "completed" };
+			return new Response([
+				{ type: "response.created", response: { id: `resp_${value}` } },
+				{ type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "" } },
+				{ type: "response.function_call_arguments.delta", output_index: 0, item_id: item.id, delta: item.arguments },
+				{ type: "response.output_item.done", output_index: 0, item },
+				...(complete ? [completed()] : []),
+			].map(frame).join(""), { headers: { "content-type": "text/event-stream" } });
+		};
+		const f = await hostFixture({ tags: "[Buffer] [Retry] [Turn100]", tools: [tool], settings: { "retry.enabled": false },
+			primary: { steps: [response("discarded", false), response("accepted", true), success("Finished")] } });
+		const run = f.run();
+		await f.started();
+		await f.clock.advance(10_000);
+		await run;
+		expect(effects).toEqual(["accepted"]);
+		expect(f.last().content).toContainEqual(expect.objectContaining({ text: "Finished" }));
+		expect(f.terminals.map(m => m.stopReason)).toEqual(["toolUse", "stop"]);
+	});
+
 	test("94 plus one parallel-tool response compacts only after both effects finish and never replays them", async () => {
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();

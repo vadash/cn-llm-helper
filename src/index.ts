@@ -4,7 +4,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { createRetryStream } from "./retry.ts";
-import { EMERGENCY_LIMIT, hasRetryTag, hasTurnTag, isRetryModel, isTurnLimitError, isTurnModel, sanitizedReason, TURN_THRESHOLD, WINDOWS } from "./protection.ts";
+import { EMERGENCY_LIMIT, hasBufferTag, hasRetryTag, hasTurnTag, isBufferModel, isRetryModel, isTurnLimitError, isTurnModel, sanitizedReason, TURN_THRESHOLD, WINDOWS } from "./protection.ts";
 import { forgetState, getState, PAYLOAD_ROUTE, publishState, type RequestRoute, type RetryState, subscribeState } from "./state.ts";
 import { type CompactMethod, type RetainedHistory, retainedHistory, successful } from "./turns.ts";
 
@@ -55,7 +55,12 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 			else if (state.turns !== undefined) fields.push(`Turns ${state.turns}/100`);
 			if (state.compacting) fields.push(`Compacting with ${state.compacting === "snapcompact" ? "Snapcompact" : "Soft"}`);
 		}
-		if (state?.enabled && !state.compacting) {
+		if (state?.buffering && !state.compacting) {
+			const { elapsedMs, bytes } = state.buffering;
+			const size = bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KiB`;
+			fields.push(`Buffering ${Math.floor(elapsedMs / 1000)}s · ${size}`);
+			if (state.deadline !== undefined) fields.push(`Retry ${state.attempt} · Retry window ends ${clockTime(state.deadline)}`);
+		} else if (state?.enabled && !state.compacting) {
 			if (state.phase === "waiting" && state.nextRetryAt !== undefined && state.deadline !== undefined) {
 				fields.push(`Retry ${state.attempt} at ${clockTime(state.nextRetryAt)} · Retry window ends ${clockTime(state.deadline)}`);
 			} else if (state.phase === "requesting" && state.deadline !== undefined) {
@@ -82,7 +87,7 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 
 	function diagnose(ctx: ExtensionContext): void {
 		const model = ctx.model;
-		if (!model || (!hasRetryTag(model) && !hasTurnTag(model)) || model.api === "openai-responses") return;
+		if (!model || (!hasRetryTag(model) && !hasTurnTag(model) && !hasBufferTag(model)) || model.api === "openai-responses") return;
 		const key = `${model.provider}:${model.id}:${model.api}`;
 		if (unsupported.has(key)) return;
 		unsupported.add(key);
@@ -91,7 +96,7 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 
 	function register(ctx: ExtensionContext): void {
 		for (const model of ctx.modelRegistry.getAll()) {
-			if ((!isRetryModel(model) && !isTurnModel(model)) || providers.has(model.provider)) continue;
+			if ((!isRetryModel(model) && !isTurnModel(model) && !isBufferModel(model)) || providers.has(model.provider)) continue;
 			providers.add(model.provider);
 			// Worker registries mirror main hooks; a local closure cannot cross their request bridge.
 			if (isMainThread) pi.registerProvider(model.provider, { stream });

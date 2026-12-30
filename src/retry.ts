@@ -8,7 +8,8 @@ import {
 } from "@oh-my-pi/pi-ai/providers/register-builtins";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { DELAYS, FIRST_OUTPUT_MS, hasRetryTag, hasTurnTag, isRetryModel, isTurnLimitError, isTurnModel, sanitizedReason, WINDOWS } from "./protection";
+import { ResponseBuffer } from "./buffer";
+import { DELAYS, FIRST_OUTPUT_MS, hasBufferTag, hasRetryTag, hasTurnTag, isBufferModel, isRetryModel, isTurnLimitError, isTurnModel, sanitizedReason, WINDOWS } from "./protection";
 import { createStatePublisher, PAYLOAD_ROUTE, publishState, type RequestRoute, type RetryState } from "./state";
 
 export interface RetryRuntime {
@@ -120,8 +121,9 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 			|| options.anthropicCompaction !== undefined || options.codexCompaction !== undefined;
 		const protectedModel = isRetryModel(model);
 		const turnModel = isTurnModel(model);
+		const bufferModel = !side && isBufferModel(model);
 		if (model.api !== "openai-responses") {
-			if (hasRetryTag(model) || hasTurnTag(model)) log.warn("cn-llm-helper: protection tags require openai-responses", { api: model.api });
+			if (hasRetryTag(model) || hasTurnTag(model) || hasBufferTag(model)) log.warn("cn-llm-helper: protection tags require openai-responses", { api: model.api });
 			return nativeStream(model, context, {
 				...options,
 				onPayload: async (...args) => {
@@ -164,6 +166,7 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 		let failures = 0;
 		let attempts = 0;
 		let committed = false;
+		let buffer: ResponseBuffer | undefined;
 		let partial: AssistantMessage | undefined;
 		let lastFailure: AssistantMessage | undefined;
 		let headers: Headers | undefined;
@@ -246,11 +249,16 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 			}
 			if (!protectedRequest) normal();
 			else upstreamStarted = true;
+			if (bufferModel && route) buffer ??= new ResponseBuffer(time.now(), replacement);
 			return replacement;
 		};
 		const canInterceptTurnLimit = () => turnModel && !side && route !== undefined && !localFailed && !committed && !lifetime.aborted;
 		const base: StreamOptions = {
 			...options, onPayload: payload,
+			onSseEvent: bufferModel ? (event, selected) => {
+				buffer?.observe(event);
+				options.onSseEvent?.(event, selected);
+			} : options.onSseEvent,
 			...(turnModel && !protectedModel && !side ? {
 				fetch: (async (input, init) => {
 					const response = await (options.fetch ?? fetch)(input, init);
@@ -337,15 +345,40 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 				armFirstOutput();
 			},
 		});
+		const emptyStop = (result: AssistantMessage) => !options.acceptEmptyResponse && result.stopReason === "stop" && !result.stopDetails
+			&& !result.content.some(block => block.type === "toolCall" || block.type === "image" || (block.type === "text" && /\S/.test(block.text)));
+		const bufferedTerminal = (event: Terminal, pending: ResponseBuffer): Terminal => {
+			const result = event.type === "done" ? event.message : event.error;
+			if (event.type === "done") {
+				const reason = pending.validate(result);
+				if (!reason && !emptyStop(result)) return event;
+				const error = message(model, reason ?? "Empty upstream completion", result);
+				error.content = [];
+				error.providerPayload = undefined;
+				if (!reason) error.errorId = AIError.create(AIError.Flag.EmptyResponse);
+				return { type: "error", reason: "error", error };
+			}
+			return { ...event, error: { ...result, content: [], providerPayload: undefined } };
+		};
 		const consume = async (source: AssistantMessageEventStream, signal: AbortSignal): Promise<Terminal | undefined> => {
 			let active = true;
 			const read = async () => {
 				for await (const event of source) {
 					if (!active) return;
-					if (event.type === "done" || event.type === "error") return event;
-					partial = event.partial;
-					if (meaningful(event)) { committed = true; clearFirstOutput(); }
-					outer.push(event);
+					if (event.type === "done" || event.type === "error") return buffer ? bufferedTerminal(event, buffer) : event;
+					if (meaningful(event)) {
+						clearFirstOutput();
+						if (!buffer) committed = true;
+					}
+					if (buffer && route) {
+						const now = time.now();
+						if (buffer.add(event, now)) updateState?.({ route, enabled: protectedRequest, turnEnabled: turnModel,
+							phase: failures ? "requesting" : "enabled", attempt: failures, deadline,
+							buffering: { bytes: buffer.bytes, elapsedMs: now - buffer.started } });
+					} else {
+						partial = event.partial;
+						outer.push(event);
+					}
 				}
 				return undefined;
 			};
@@ -353,6 +386,20 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 			finally { active = false; }
 		};
 		const finish = (result: AssistantMessage) => {
+			if (buffer?.unsafe && result.stopReason === "error" && !result.errorInternal) {
+				diagnostic("warn", "replay blocked after possible provider-side effects", result);
+				// An empty error with a transient classification would let OMP replay the hidden operation.
+				result = internalFailure(message(model, "Buffered response failed after possible provider-side effects; replay blocked", result));
+			}
+			if (route && !side && (protectedRequest || turnModel || bufferModel)) {
+				diagnostic("debug", "terminal", result, {
+					buffered: bufferModel, stopReason: result.stopReason, outputTokens: result.usage.output,
+					hasText: result.content.some(block => block.type === "text" && /\S/.test(block.text)),
+					hasThinking: result.content.some(block => block.type === "thinking"),
+					hasToolCalls: result.content.some(block => block.type === "toolCall"),
+				});
+			}
+			if (result.stopReason !== "aborted" && result.stopReason !== "error") buffer?.release(outer);
 			outer.push(result.stopReason === "aborted" || result.stopReason === "error"
 				? { type: "error", reason: result.stopReason, error: result }
 				: { type: "done", reason: result.stopReason, message: result });
@@ -390,11 +437,9 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 					if (caller?.aborted || deadlineAbort.signal.aborted) throw lifetime.reason;
 					if (!terminal) throw new Error("Native stream ended without a result");
 					const result = terminal.type === "done" ? terminal.message : terminal.error;
-					const empty = terminal.type === "done" && !options.acceptEmptyResponse
-						&& result.stopReason === "stop" && !result.stopDetails
-						&& !result.content.some(block => block.type === "toolCall" || block.type === "image"
-							|| (block.type === "text" && /\S/.test(block.text)));
-					if (localFailed || committed || !upstreamStarted || result.stopReason === "aborted" || (!empty && terminal.type === "done")) {
+					const empty = terminal.type === "done" && emptyStop(result);
+					if (localFailed || committed || !upstreamStarted || result.stopReason === "aborted" || (!empty && terminal.type === "done")
+						|| buffer?.unsafe || buffer?.truncated || (buffer && result.errorInternal)) {
 						if (localFailed) internalFailure(result);
 						if (failures && terminal.type === "done" && !empty) { diagnostic("debug", "recovered"); report("Retry recovered", 0); }
 						finish(result);
@@ -407,10 +452,11 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 					}
 					const failure = empty ? message(model, "Empty upstream completion", result) : result;
 					if (empty) failure.errorId = AIError.create(AIError.Flag.EmptyResponse);
+					buffer = undefined;
 					await wait(failure, lifetime);
 					try {
 						if (result.usage.totalTokens > 0 || result.usage.aiu !== undefined)
-							options.onDiscardedAttempt?.(result, empty ? "empty-completion" : "provider-error");
+							options.onDiscardedAttempt?.(result, empty || AIError.is(failure.errorId, AIError.Flag.EmptyResponse) ? "empty-completion" : "provider-error");
 					} catch {}
 				}
 			} catch (error) {

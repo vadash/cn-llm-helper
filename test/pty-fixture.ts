@@ -20,7 +20,7 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import cnLlmHelper from "../src/index";
 import { createRetryStream } from "../src/retry";
 import { Clock } from "./clock";
-import { context, http, silent, success, Upstream } from "./upstream";
+import { context, frame, http, streaming, success, textEvents, Upstream } from "./upstream";
 import { seedHistory } from "./history";
 
 const root = mkdtempSync(path.join(tmpdir(), "cn-helper-pty-"));
@@ -72,11 +72,11 @@ async function makeSession(id: string, child: boolean, taggedModel = true, withP
     } });
     pi.registerCommand("cn-retry", { description: "Start a local scripted retry", handler: async () => {
       const childSession = sessions.find(item => item.agentKind === "sub" && item.model === tagged)!;
-      const quiet = silent(clock);
-      const upstream = new Upstream(clock, [http(503), quiet.step]);
+      const live = streaming(clock, [{ after: 2_000, data: textEvents("secret").slice(0, 4).map(frame).join("") }]);
+      const upstream = new Upstream(clock, [http(503), live.step]);
       registry.registerProvider("pty-local", { stream: createRetryStream(pi.logger, clock) });
       const hook = getProviderHooks("pty-local")!.stream!;
-      retryDone = hook(tagged, context, {
+      retryDone = hook({ ...tagged, name: `${tagged.name} [Buffer]` }, context, {
         apiKey: "local-only", fetch: upstream.fetch, signal: active.signal,
         onPayload: (payload, model, signal) => childSession.extensionRunner!.emitBeforeProviderRequest(payload, model, signal),
       }).result();
@@ -85,6 +85,10 @@ async function makeSession(id: string, child: boolean, taggedModel = true, withP
     } });
     pi.registerCommand("cn-advance", { description: "Advance local test time", handler: async () => {
       await clock.advance(10_000);
+      await mode.focusAgentSession("ChildA");
+    } });
+    pi.registerCommand("cn-buffer", { description: "Receive local buffered output", handler: async () => {
+      await clock.advance(2_000);
       await mode.focusAgentSession("ChildA");
     } });
     pi.registerCommand("cn-cancel", { description: "Cancel local test retry", handler: async () => {

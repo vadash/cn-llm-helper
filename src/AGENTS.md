@@ -1,6 +1,6 @@
 # Extension contracts
 
-[protection.ts](protection.ts) owns tags and limits. Match `[Retry]` and `[Turn100]` independently in the display name, ignoring case. Never infer them from IDs, providers or `[INF]`. Untagged models stay native, even on a hooked provider. Warn on tagged non-Responses transports and leave them native.
+[protection.ts](protection.ts) owns model tags and retry limits. Match `[Retry]`, `[Turn100]` and `[Buffer]` independently in the display name, ignoring case. Never infer them from IDs, providers or `[INF]`. Untagged models stay native, even on a hooked provider. Warn on tagged non-Responses transports and leave them native.
 
 ## Request ownership
 
@@ -12,7 +12,8 @@ Keep deadlines and cancellation per request, turn state per session. Share only 
 
 In [retry.ts](retry.ts), call the native adapter directly; the top-level dispatcher would recurse. Preserve auth, prepared payload callbacks and live streaming. Limit protected HTTP attempts to one per try. `[Turn100]` alone must retain native retry policy for ordinary failures.
 
-- Retry all upstream failures before output, including auth, billing, malformed or empty responses, but not local errors. Stream immediately. Never replay committed text or tool calls; pass partial failures to OMP.
+- Retry all upstream failures before output, including auth, billing, malformed or empty responses, but not local errors. Stream immediately unless `[Buffer]` is enabled. Never replay committed text or tool calls; pass live partial failures to OMP.
+- `[Buffer]` holds one response until the terminal status, content and completed calls validate. Drop failed output, not its usage. Keep native retry policy without `[Retry]`. Never replay possible hosted effects, truncated output or local capacity failures. Update focused progress on incoming events, not a polling timer.
 - Allow three minutes per attempt to first meaningful output. Headers, keepalives and start metadata don’t qualify. This is not a generation timeout. The initial wait can precede the retry window.
 - The first failure starts one deadline: ten minutes for main, five for any child. Include waits, native recovery and in-flight retries. Changing errors or re-entering the same failed request cannot renew it. Success ends the episode; a different fallback model gets its own window.
 - Wait 10, 20, 30, 60, then 120 seconds repeatedly, with uniform ±20% jitter. Longer valid `Retry-After` or `retry-after-ms` values are floors. If too long, wait cancellably until expiry; never retry early or extend the deadline.

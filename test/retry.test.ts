@@ -106,11 +106,118 @@ describe("literal activation and native delegation", () => {
 		const result = await terminal(f, 0);
 		expect(result.content).toContainEqual(expect.objectContaining({ type: "text", text: "live" }));
 		expect(payloadCalls).toBe(1);
+		expect(f.logs.some(l => l.action.endsWith(": terminal") && l.fields?.buffered === false && l.fields.hasText === true)).toBe(true);
 		expect(responseStatus).toBe(200);
 		expect(f.upstream.requests[0]?.headers.get("authorization")).toBe("Bearer local-test-only");
 		expect(f.upstream.requests[0]?.headers.get("x-request-test")).toBe("preserved");
 		expect(f.upstream.requests[0]?.body.temperature).toBe(0.25);
 		expect(f.upstream.requests[0]?.body).not.toHaveProperty(PAYLOAD_ROUTE);
+	});
+});
+
+describe("transactional Responses delivery", () => {
+	const selected = { ...model, name: "Local [Retry] [BuFfEr] [Turn100]" };
+	const sse = (...events: unknown[]): UpstreamStep => () => new Response(events.map(frame).join(""), { headers: { "content-type": "text/event-stream" } });
+	const call = { type: "function_call", id: "fc_one", call_id: "call_one", name: "record", arguments: '{"value":"ok"}', status: "completed" };
+	const toolStart = { type: "response.output_item.added", output_index: 0, item: { ...call, arguments: "", status: "in_progress" } };
+	const toolEnd = { type: "response.output_item.done", output_index: 0, item: call };
+
+	test.each([selected.name, "Local [Buffer]"])("%s holds events until completion, not just first output", async name => {
+		const clock = new Clock();
+		const parts = textEvents("answer");
+		const live = streaming(clock, [
+			{ after: 1_500, data: parts.slice(0, 4).map(frame).join("") },
+			{ after: 180_000, data: parts.slice(4).map(frame).join(""), end: true },
+		]);
+		const f = fixture([live.step], { clock, selected: { ...model, name } });
+		await clock.advance(180_001);
+		expect(f.events).toEqual([]);
+		expect(getState(main.sessionId)?.buffering).toMatchObject({ bytes: 6, elapsedMs: 1500 });
+		const result = await terminal(f, 1_499);
+		expect(result.stopReason).toBe("stop");
+		expect(f.events.map(e => e.type)).toEqual(["start", "text_start", "text_delta", "text_end", "done"]);
+		expect(f.events[2]).toMatchObject({ delta: "answer" });
+		expect(getState(main.sessionId)?.buffering).toBeUndefined();
+		expect(clock.pending).toBe(0);
+	});
+
+	test.each(["text", "thinking", "tool"])("drops failed %s before retry without leaking any events", async kind => {
+		const prefix = kind === "text" ? textEvents("discard me").slice(0, 4) : kind === "tool" ? [toolStart, toolEnd] : [
+			{ type: "response.output_item.added", output_index: 0, item: { type: "reasoning", id: "rs_one", summary: [] } },
+			{ type: "response.reasoning_summary_text.delta", output_index: 0, item_id: "rs_one", delta: "discard me" },
+		];
+		const f = fixture([sse(...prefix), success("clean response")], { selected });
+		await f.clock.advance(9_999);
+		expect(f.events).toEqual([]);
+		expect(getState(main.sessionId)).toMatchObject({ phase: "waiting", deadline: 600_000 });
+		expect((await terminal(f, 1)).stopReason).toBe("stop");
+		expect(f.events.map(e => e.type)).toEqual(["start", "text_start", "text_delta", "text_end", "done"]);
+		expect(f.events[2]).toMatchObject({ delta: "clean response" });
+		expect(f.upstream.requests.map(r => r.at)).toEqual([0, 10_000]);
+		expect(JSON.stringify(f.logs)).not.toMatch(/discard me|clean response/);
+		expect(f.logs.some(l => l.action.endsWith(": terminal") && l.fields?.buffered === true && l.fields.stopReason === "stop")).toBe(true);
+	});
+
+	test.each(["unfinished", "malformed", "duplicate"])("rejects %s function calls before delivery", async kind => {
+		const bad = kind === "unfinished" ? [toolStart] : kind === "malformed" ? [toolStart, { ...toolEnd, item: { ...call, arguments: '{"value":' } }]
+			: [toolStart, toolEnd, { ...toolStart, output_index: 1 }, { ...toolEnd, output_index: 1 }];
+		const f = fixture([sse(...bad, completed()), success("repaired")], { selected });
+		expect((await terminal(f, 10_000)).content).toContainEqual(expect.objectContaining({ text: "repaired" }));
+		expect(f.events.some(e => e.type.startsWith("toolcall"))).toBe(false);
+	});
+
+	test("preserves turn-limit precedence, native callbacks and independent retry settings", async () => {
+		const f = fixture([http(400, undefined, "session_turn_limit_exceeded")], { selected });
+		expect(isTurnLimitError(await terminal(f))).toBe(true);
+		expect(f.upstream.requests).toHaveLength(1);
+		const observed: string[] = [];
+		const standalone = fixture([sse(toolStart, completed()), success("must not retry")], {
+			selected: { ...model, name: "[Buffer]" }, options: { onSseEvent: e => { if (e.event) observed.push(e.event); } },
+		});
+		expect(await terminal(standalone)).toMatchObject({ stopReason: "error", content: [] });
+		expect(observed).toContain("response.completed");
+		expect(standalone.upstream.requests).toHaveLength(1);
+	});
+
+	test("does not replay hosted tool activity or publish failed partials", async () => {
+		const item = { type: "web_search_call", id: "ws_one", status: "completed" };
+		const f = fixture([sse({ ...toolEnd, item }, ...textEvents("private").slice(0, 4)), success("unsafe")], { selected });
+		expect(await terminal(f)).toMatchObject({ stopReason: "error", content: [] });
+		expect(f.events.map(e => e.type)).toEqual(["error"]);
+		expect(f.upstream.requests).toHaveLength(1);
+	});
+
+	test("does not publish or retry truncated output at the token limit", async () => {
+		const f = fixture([sse(...textEvents("cut off").slice(0, -1), { type: "response.incomplete", response: {
+			status: "incomplete", incomplete_details: { reason: "max_output_tokens" },
+		} })], { selected });
+		expect(await terminal(f)).toMatchObject({ stopReason: "error", content: [] });
+		expect(f.upstream.requests).toHaveLength(1);
+		expect(f.events.map(e => e.type)).toEqual(["error"]);
+	});
+
+	test("aborts buffered work without flushing on cancellation or deadline", async () => {
+		for (const cancel of [true, false]) {
+			const clock = new Clock();
+			const controller = new AbortController();
+			const live = streaming(clock, [{ after: 0, data: textEvents("private").slice(0, 4).map(frame).join("") }]);
+			const f = fixture([http(503), live.step], { clock, selected, options: { signal: controller.signal } });
+			await clock.advance(11_000);
+			if (cancel) controller.abort();
+			const result = await terminal(f);
+			expect(result).toMatchObject({ stopReason: cancel ? "aborted" : "error", content: [] });
+			expect(AIError.is(result.errorId, AIError.Flag.RetriesExhausted)).toBe(!cancel);
+			expect(f.events.map(e => e.type)).toEqual(["error"]);
+			expect(live.observation.aborted).toBe(1);
+			expect(clock.pending).toBe(0);
+		}
+	});
+
+	test("stops an oversized attempt locally rather than streaming or retrying it", async () => {
+		const f = fixture([sse(...textEvents("x".repeat(8 * 1024 * 1024 + 1)).slice(0, 4))], { selected });
+		expect(await terminal(f)).toMatchObject({ stopReason: "error", errorInternal: true, errorMessage: expect.stringContaining("buffer limit"), content: [] });
+		expect(f.upstream.requests).toHaveLength(1);
+		expect(f.events.map(e => e.type)).toEqual(["error"]);
 	});
 });
 
