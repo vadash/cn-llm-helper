@@ -577,6 +577,105 @@ describe("retained assistant turns through native lifecycle", () => {
 	});
 });
 
+describe("provider identity after recorded compaction", () => {
+	for (const name of ["Sol [Turn100]", "Sol [Turn100] [Codex]", "Sol [Turn100] [Codex] [Retry]"]) {
+		for (const method of ["snapcompact", "soft"] as const) {
+			it(`${name} rotates after ${method} while preserving local ownership and resume identity`, async () => {
+				const [model] = models([{ name }]);
+				const owner = await session(model!, mainAgent, true, { seed: manager => seedTurns(manager, 12) });
+				const persisted = owner.manager.getSessionId();
+				const native = "11111111-1111-4111-8111-111111111111";
+				const cache = "22222222-2222-4222-8222-222222222222";
+				const installation = "33333333-3333-4333-8333-333333333333";
+				const turn = "44444444-4444-4444-8444-444444444444";
+				const wire: Array<{ headers: Headers; body: Record<string, unknown> }> = [];
+				const options: StreamOptions = { sessionId: native, promptCacheKey: cache,
+					headers: { "Session-Id": native, "THREAD-ID": native, "X-Client-Request-Id": native,
+						"X-Codex-Window-Id": `${native}:7`, "X-Keep": "unchanged",
+						"X-Codex-Turn-Metadata": JSON.stringify({ session_id: native, thread_id: native,
+							window_id: `${native}:7`, installation_id: installation, turn_id: turn, extra: "keep" }) },
+					fetch: (async (_input, init) => {
+						wire.push({ headers: new Headers(init?.headers), body: JSON.parse(String(init?.body)) });
+						return success();
+					}) as NonNullable<StreamOptions["fetch"]>,
+				};
+				const send = async (overrides: StreamOptions = {}) => {
+					expect((await request(owner, model!, { ...options, ...overrides }).result()).stopReason).toBe("stop");
+					return wire.at(-1)!;
+				};
+				expect((await send()).headers.get("session-id")).toBe(native);
+				await recordCompaction(owner.manager, owner.runner, "remote");
+				expect((await send()).headers.get("session-id")).toBe(native);
+				await recordCompaction(owner.manager, owner.runner, method);
+				const first = await send();
+				const rotated = first.headers.get("session-id");
+				expect(rotated).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+				expect(rotated).not.toBe(native);
+				expect(rotated).not.toBe(persisted);
+				for (const header of ["thread-id", "x-client-request-id"]) expect(first.headers.get(header)).toBe(rotated);
+				expect(first.headers.get("x-codex-window-id")).toBe(`${rotated}:0`);
+				expect(first.headers.get("x-keep")).toBe("unchanged");
+				expect(JSON.parse(first.headers.get("x-codex-turn-metadata")!)).toMatchObject({
+					session_id: rotated, thread_id: rotated, window_id: `${rotated}:0`,
+					installation_id: installation, turn_id: turn, extra: "keep",
+				});
+				expect(first.body.prompt_cache_key).toBe(rotated);
+				expect((await send()).headers.get("session-id")).toBe(rotated);
+				await owner.runner.emit({ type: "session_start" });
+				expect((await send()).headers.get("session-id")).toBe(rotated);
+				const fresh = await send({ sessionId: cache });
+				expect(fresh.headers.get("session-id")).not.toBe(rotated);
+				await recordCompaction(owner.manager, owner.runner, method === "soft" ? "snapcompact" : "soft");
+				expect((await send()).headers.get("session-id")).not.toBe(rotated);
+				expect(owner.manager.getSessionId()).toBe(persisted);
+				expect(wire.every(request => !(PAYLOAD_ROUTE in request.body))).toBe(true);
+				expect(options.headers!["Session-Id"]).toBe(native);
+			});
+		}
+	}
+	for (const cancelled of [false, true]) {
+		it(`does not rotate after ${cancelled ? "cancelled" : "failed"} compaction`, async () => {
+			const [model] = models([{ name: "Sol [Turn100] [Codex]" }]);
+			const owner = await session(model!, mainAgent, true, {
+				seed: manager => seedTurns(manager, 94), compact: async () => {
+					throw cancelled ? new CompactionCancelledError() : new Error("summary failed");
+				},
+			});
+			const identities: string[] = [];
+			const options: StreamOptions = { sessionId: "11111111-1111-4111-8111-111111111111", fetch: (async (_input, init) => {
+				identities.push(new Headers(init?.headers).get("session-id")!);
+				return success();
+			}) as NonNullable<StreamOptions["fetch"]> };
+			await request(owner, model!, options).result();
+			await complete(owner);
+			await owner.waitStatus(text => text === "Turns 95/100 · Auto-compact at 95");
+			await request(owner, model!, options).result();
+			expect(identities).toEqual([options.sessionId!, options.sessionId!]);
+		});
+	}
+	it("keeps untagged summaries and side requests native after compaction", async () => {
+		const [tagged, plain] = models([{ name: "Sol [Turn100] [Codex]" }, { name: "Summary" }]);
+		const owner = await session(tagged!, mainAgent, true, { seed: manager => seedTurns(manager, 12) });
+		await recordCompaction(owner.manager, owner.runner, "soft");
+		const native = "11111111-1111-4111-8111-111111111111";
+		const cache = "22222222-2222-4222-8222-222222222222";
+		const wire: Array<{ headers: Headers; body: Record<string, unknown> }> = [];
+		const options: StreamOptions = { sessionId: native, promptCacheKey: cache, fetch: (async (_input, init) => {
+			wire.push({ headers: new Headers(init?.headers), body: JSON.parse(String(init?.body)) });
+			return success();
+		}) as NonNullable<StreamOptions["fetch"]> };
+		for (const side of [{ parentSessionId: cache }, { forkEffortControls: true }]) {
+			expect((await request(owner, tagged!, { ...options, ...side }).result()).stopReason).toBe("stop");
+			expect(wire.at(-1)!.headers.get("thread-id")).toBe(native);
+			expect(wire.at(-1)!.body.prompt_cache_key).toBe(cache);
+		}
+		owner.select(plain!);
+		expect((await request(owner, plain!, options).result()).stopReason).toBe("stop");
+		expect(wire.at(-1)!.body.prompt_cache_key).toBe(cache);
+		expect(wire.at(-1)!.headers.has("x-codex-turn-metadata")).toBe(false);
+	});
+});
+
 describe("foreground compaction and lazy retained refresh", () => {
 	it("waits for the tool batch, compacts 94 plus ten parallel tools as 95, and lazily refreshes to 24", async () => {
 		const [model] = models([{ name: "Sol [Turn100] [Retry]" }]);

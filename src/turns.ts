@@ -12,6 +12,7 @@ export function successful(message: AgentMessage): message is AssistantMessage {
 
 export class RetainedHistory {
 	readonly turns: number = 0;
+	providerEpoch?: string;
 	pendingRefresh = false;
 	private method: CompactMethod = "snapcompact";
 	private blocked = false;
@@ -24,7 +25,10 @@ export class RetainedHistory {
 		let compaction = -1;
 		for (let index = 0; index < branch.length; index++) {
 			const entry = branch[index]!;
-			if (entry.type === "reset_boundary") reset = index;
+			if (entry.type === "reset_boundary") {
+				reset = index;
+				this.providerEpoch = undefined;
+			}
 			if (entry.type !== "compaction") continue;
 			compaction = index;
 			this.rememberMethod(entry);
@@ -49,6 +53,8 @@ export class RetainedHistory {
 	private rememberMethod(entry: CompactionEntry): void {
 		if (entry.method === "snapcompact") this.method = "soft";
 		else if (entry.method === "soft") this.method = "snapcompact";
+		else return;
+		this.providerEpoch = entry.id;
 	}
 
 	compacted(entry?: CompactionEntry): boolean {

@@ -286,8 +286,16 @@ describe("native worker mirror and plugin lifecycle", () => {
 			await main.focus(snapshot.sessionId, id);
 			expect(main.status).toContain(`Turns ${snapshot.retainedTurns}/100`);
 		}
-		expect(payloads.filter(item => item.body.model === "turn-child")).toHaveLength(2);
-		expect(payloads.filter(item => item.body.model === "turn-nested")).toHaveLength(2);
+		const identities: unknown[] = [];
+		for (const model of ["turn-child", "turn-nested"]) {
+			const sent = payloads.filter(item => item.body.model === model);
+			expect(sent).toHaveLength(2);
+			expect(sent[1]!.body.prompt_cache_key).not.toBe(sent[0]!.body.prompt_cache_key);
+			expect(sent[1]!.body.prompt_cache_key).not.toBe(childId);
+			expect(sent[1]!.body.prompt_cache_key).not.toBe(nestedId);
+			identities.push(sent[1]!.body.prompt_cache_key);
+		}
+		expect(identities[0]).not.toBe(identities[1]);
 		expect(payloads.every(item => !(PAYLOAD_ROUTE in item.body))).toBe(true);
 	}, 15_000);
 	it("keeps a worker retry deadline across a late turn_end and retires it on fallback", async () => {

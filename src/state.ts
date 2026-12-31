@@ -4,6 +4,7 @@ export type RequestRoute = {
 	sessionId: string;
 	agentId: string;
 	kind: "main" | "sub";
+	compactionId?: string;
 };
 
 type ModelState = {

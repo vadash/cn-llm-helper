@@ -124,6 +124,32 @@ describe("real AgentSession recovery with the bounded native Responses plugin", 
 		expect(f.clock.pending).toBe(0);
 	}, 15_000);
 
+	test.each(["snapcompact", "soft"] as const)("%s starts a new wire identity without changing the local session or breaking /fresh", async method => {
+		const f = await hostFixture({ tags: "[Turn100] [Retry] [Codex]", retainedTurns: 12, vision: true,
+			primary: { repeat: success("Identity preserved locally") }, summary: { repeat: success("Compacted context") },
+			settings: { "retry.enabled": false, "compaction.keepRecentTokens": 1 },
+		});
+		await f.run();
+		const persisted = f.manager.getSessionId();
+		const sent = f.sources.get("primary")!.requests;
+		const before = sent[0]!.headers.get("session-id");
+		await f.session.compact(undefined, { mode: method, suppressContinuation: true });
+		await f.run();
+		const rotated = sent[1]!.headers.get("session-id");
+		expect(rotated).not.toBe(before);
+		expect(sent[1]!.headers.get("thread-id")).toBe(rotated);
+		expect(sent[1]!.body.prompt_cache_key).toBe(rotated);
+		expect(sent[1]!.body.previous_response_id).toBeUndefined();
+		await f.run();
+		expect(sent[2]!.headers.get("session-id")).toBe(rotated);
+		expect(f.session.freshSession()).toBeDefined();
+		await f.run();
+		expect(sent[3]!.headers.get("session-id")).not.toBe(rotated);
+		expect(f.manager.getSessionId()).toBe(persisted);
+		expect(f.last().content).toContainEqual(expect.objectContaining({ text: "Identity preserved locally" }));
+		expect(f.sources.get("summary")!.requests.every(request => !request.headers.has("x-codex-turn-metadata"))).toBe(true);
+	}, 15_000);
+
 	test("repeated known-limit rejection stops after one native compaction across provider reentry", async () => {
 		const f = await hostFixture({ tags: "[Turn100] [Retry]", retainedTurns: 12, vision: true,
 			primary: { repeat: http(400, undefined, "session_turn_limit_exceeded") },

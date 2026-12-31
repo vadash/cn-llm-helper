@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { AssistantMessage, AssistantMessageEvent, Context, Model, ProviderRetry, StreamOptions } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { ProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
@@ -25,6 +26,31 @@ async function takeRoute(value: unknown, signal?: AbortSignal): Promise<RequestR
 	if (route) delete route.onRunSignal;
 	if (signal) await onRunSignal?.(signal);
 	return route;
+}
+
+function compactedOptions(model: Model, options: StreamOptions, route: RequestRoute): StreamOptions {
+	const bytes = createHash("sha1").update(Buffer.from("6ba7b8119dad11d180b400c04fd430c8", "hex"))
+		.update(`cn-llm-helper:${route.sessionId}:${options.sessionId}:${route.compactionId}`).digest();
+	bytes[6] = (bytes[6]! & 0x0f) | 0x50;
+	bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+	const hex = bytes.toString("hex", 0, 16);
+	const sessionId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+	const headers = new Headers(model.headers);
+	for (const [name, value] of Object.entries(options.headers ?? {})) headers.set(name, value);
+	for (const name of ["session-id", "thread-id", "x-client-request-id"]) {
+		if (headers.has(name)) headers.set(name, sessionId);
+	}
+	if (headers.has("x-codex-window-id")) headers.set("x-codex-window-id", `${sessionId}:0`);
+	const rawMetadata = headers.get("x-codex-turn-metadata");
+	if (rawMetadata) {
+		let metadata: unknown;
+		try { metadata = JSON.parse(rawMetadata); } catch {}
+		if (metadata && typeof metadata === "object" && !Array.isArray(metadata)) {
+			headers.set("x-codex-turn-metadata", JSON.stringify({ ...metadata,
+				session_id: sessionId, thread_id: sessionId, window_id: `${sessionId}:0` }));
+		}
+	}
+	return { ...options, sessionId, promptCacheKey: sessionId, headers: Object.fromEntries(headers) };
 }
 
 export function nativeStream(model: Model, context: Context, options: StreamOptions): AssistantMessageEventStream {
@@ -109,6 +135,8 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime, codexV
 		const lifetime = caller ? AbortSignal.any([stop.signal, caller]) : stop.signal;
 		const reroute = new Error("cn-llm-helper protected pre-send dispatch");
 		let route: RequestRoute | undefined;
+		let identityApplied = false;
+		let redispatch = false;
 		const status = new RequestStatus();
 		let recovery: RetryTiming | undefined;
 		let preparedPayload: unknown;
@@ -162,11 +190,24 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime, codexV
 			try { route = await takeRoute(replacement, turnModel && !side ? caller : undefined) ?? route; }
 			catch (error) { localFailed = true; localError = error; throw error; }
 			if (route && !side) status.start(route, protectedModel, turnModel);
+			let changedIdentity = false;
+			if (!identityApplied && turnModel && !side && route?.compactionId && options.sessionId) {
+				options = compactedOptions(model, options, route);
+				Object.assign(base, { sessionId: options.sessionId, promptCacheKey: options.promptCacheKey, headers: options.headers });
+				identityApplied = true;
+				changedIdentity = true;
+			}
 			if (!recovery && protectedModel && !side && route) {
 				recovery = new RetryTiming(time, route.kind, lifetime);
-				preparedPayload = replacement;
-				usePreparedPayload = true;
+				if (!changedIdentity) {
+					preparedPayload = replacement;
+					usePreparedPayload = true;
+				}
+				redispatch = true;
+			}
+			if (changedIdentity || redispatch) {
 				// register-builtins copies options before the payload callback. Re-dispatch before fetch so unknown routes retain native HTTP budgets.
+				redispatch = true;
 				throw reroute;
 			}
 			if (recovery) upstreamStarted = true;
@@ -329,7 +370,11 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime, codexV
 					options = { ...options, headers };
 					base.headers = headers;
 				}
-				const discovery = await consume(nativeStream(model, context, { ...base, signal: lifetime }), lifetime);
+				let discovery = await consume(nativeStream(model, context, { ...base, signal: lifetime }), lifetime);
+				if (redispatch && !localFailed) {
+					redispatch = false;
+					if (!recovery) discovery = await consume(nativeStream(model, context, { ...base, signal: lifetime }), lifetime);
+				}
 				if (!recovery || localFailed) {
 					if (!discovery) throw new Error("Native stream ended without a result");
 					settle(localFailed ? internalFailure(discovery) : discovery);

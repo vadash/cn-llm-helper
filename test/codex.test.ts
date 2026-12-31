@@ -17,7 +17,7 @@ const selected = { ...model, name: "Sol [cOdEx]" };
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-7][0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ua = (version: string) => `codex-tui/${version} (Windows 10.0.26100; x86_64) WindowsTerminal (codex-tui; ${version})`;
 
-function fixture(config: { clock?: Clock; probe?: () => Promise<string> } = {}) {
+function fixture(config: { clock?: Clock; probe?: () => Promise<string>; route?: RequestRoute } = {}) {
 	const clock = config.clock ?? new Clock(1_900_000_000_000);
 	const logs: Array<{ level: string; action: string; fields?: Record<string, unknown> }> = [];
 	const logger = Object.fromEntries(["debug", "warn", "error"].map(level => [level,
@@ -26,7 +26,7 @@ function fixture(config: { clock?: Clock; probe?: () => Promise<string> } = {}) 
 	const hook = createRetryStream(logger, clock, config.probe ?? (async () => "codex-cli 0.160.0\n"));
 	function request(steps: UpstreamStep[] = [success()], options: StreamOptions = {}, requestModel: Model = selected, input: Context = context) {
 		const upstream = new Upstream(clock, steps);
-		const supplied = routeOptions(route, upstream.fetch, { sessionId: owner, ...options });
+		const supplied = routeOptions(config.route ?? route, upstream.fetch, { sessionId: owner, ...options });
 		const stream = hook(requestModel, input, supplied);
 		const events: AssistantMessageEvent[] = [];
 		const drained = (async () => { for await (const event of stream) events.push(event); })();
@@ -201,6 +201,26 @@ describe("Codex generation identity", () => {
 			expect(physical.headers.get("x-codex-turn-metadata")).toBe(wire(request).get("x-codex-turn-metadata"));
 			expect(physical.headers.get("session-id")).toBe(owner);
 		}
+	});
+
+	test.each(["[Codex] [Turn100]", "[Codex] [Turn100] [Retry] [Buffer]"])("%s keeps the rotated session and turn metadata across HTTP retries", async name => {
+		const f = fixture({ route: { ...route, compactionId: "recorded-snapshot" } });
+		const request = f.request([http(503), success("after rotation")], {
+			maxHttpAttempts: 2, providerRetryWait: async () => {},
+			onPayload: payload => ({ ...(payload as object), temperature: 0.25 }),
+		}, { ...selected, name });
+		expect((await f.finish(request, 10_000)).content).toContainEqual(expect.objectContaining({ text: "after rotation" }));
+		expect(request.upstream.requests).toHaveLength(2);
+		const rotated = wire(request).get("session-id");
+		expect(rotated).not.toBe(owner);
+		for (const physical of request.upstream.requests) {
+			expect(physical.headers.get("session-id")).toBe(rotated);
+			expect(physical.body.prompt_cache_key).toBe(rotated);
+			expect(physical.body.temperature).toBe(0.25);
+			expect(physical.headers.get("x-codex-turn-metadata")).toBe(wire(request).get("x-codex-turn-metadata"));
+		}
+		expect(metadata(wire(request))).toMatchObject({ session_id: rotated, thread_id: rotated, window_id: `${rotated}:0` });
+		expect(request.supplied.sessionId).toBe(owner);
 	});
 
 	test("Codex alone preserves native HTTP attempts, prepared payload and callbacks", async () => {

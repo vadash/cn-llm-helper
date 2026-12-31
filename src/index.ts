@@ -210,7 +210,7 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 		const state = current;
 		(event.payload as Record<string, unknown>)[PAYLOAD_ROUTE] = {
 			...routeFor(ctx),
-			...(isTurnModel(ctx.model) && state ? { onRunSignal: (signal: AbortSignal) => {
+			...(isTurnModel(ctx.model) && state ? { compactionId: state.history.providerEpoch, onRunSignal: (signal: AbortSignal) => {
 				if (current === state) state.runSignal = signal;
 			} } : {}),
 		};
