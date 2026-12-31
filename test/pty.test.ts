@@ -5,7 +5,7 @@ import { KittyTerminal, loadModuleSync } from "kitty-vt-wasm";
 
 const wasm = loadModuleSync(Bun.resolveSync("kitty-vt-wasm/kitty-vt.wasm", import.meta.dir));
 
-test("native ConPTY renders combined focused protections, compaction and lazy refresh with native visibility", async () => {
+function startTerminal(fixtureArgs: string[] = []) {
   const terminal = KittyTerminal.createSync({ columns: 160, rows: 40, scrollback: 100, wasm, onEvent() {} });
   const pty = new PtySession();
   let changed = Promise.withResolvers<void>();
@@ -13,7 +13,7 @@ test("native ConPTY renders combined focused protections, compaction and lazy re
   let raw = "";
   const done = pty.startArgv({
     application: process.execPath,
-    args: ["--preload", path.join(import.meta.dir, "host-resolver.ts"), path.join(import.meta.dir, "pty-fixture.ts")],
+    args: ["--preload", path.join(import.meta.dir, "host-resolver.ts"), path.join(import.meta.dir, "pty-fixture.ts"), ...fixtureArgs],
     cwd: path.resolve(import.meta.dir, ".."),
     env: { ...process.env, TERM: "xterm-256color", PI_TEST_RUNTIME: "", NO_COLOR: "1" },
     cols: 160, rows: 40, timeoutMs: 30_000,
@@ -34,6 +34,60 @@ test("native ConPTY renders combined focused protections, compaction and lazy re
       }
     } finally { clearTimeout(timer); }
   }
+  return {
+    pty, done, screen, waitFor,
+    close: async () => {
+      if (!stopped) pty.kill();
+      await done;
+      terminal.dispose();
+    },
+  };
+}
+
+test("native ConPTY persists the snapcompact plugin toggle and reopens it disabled", async () => {
+  const { pty, done, screen, waitFor, close } = startTerminal(["--settings"]);
+  const openPlugin = async () => {
+    pty.write("/settings\r");
+    await waitFor(text => text.includes("Appearance") && text.includes("Plugins"));
+    pty.write("\x1b[D");
+    await waitFor(text => text.includes("cn-llm-helper") && text.includes("[npm]"));
+    pty.write("\r");
+  };
+  const closeSettings = async () => {
+    pty.write("\x1b");
+    await waitFor(text => text.includes("cn-llm-helper") && text.includes("[npm]"));
+    pty.write("\x1b");
+    await waitFor(text => text.includes("Turns 24/100") && !/snapcompact\s+(true|false)/.test(text));
+  };
+  try {
+    await waitFor(text => text.includes("Turns 24/100") && !/snapcompact\s+(true|false)/.test(text));
+    await openPlugin();
+    await waitFor(text => /snapcompact\s+false/.test(text));
+    expect(screen()).toMatch(/snapcompact\s+false/);
+    pty.write("\x1b[B");
+    pty.write(" ");
+    await waitFor(text => /snapcompact\s+true/.test(text));
+    expect(screen()).toMatch(/snapcompact\s+true/);
+    pty.write(" ");
+    await waitFor(text => /snapcompact\s+false/.test(text));
+    expect(screen()).toMatch(/snapcompact\s+false/);
+    await closeSettings();
+    pty.write("/cn-read-settings\r");
+    await waitFor(text => text.includes("Native snapcompact: false"));
+    expect(screen()).toContain("Native snapcompact: false");
+    await openPlugin();
+    await waitFor(text => /snapcompact\s+false/.test(text));
+    expect(screen()).toMatch(/snapcompact\s+false/);
+    await closeSettings();
+    pty.write("/cn-done\r");
+    expect(await done).toMatchObject({ cancelled: false, timedOut: false, exitCode: 0 });
+  } finally {
+    await close();
+  }
+}, 35_000);
+
+test("native ConPTY renders combined focused protections, compaction and lazy refresh with native visibility", async () => {
+  const { pty, done, screen, waitFor, close } = startTerminal();
   const returnToMain = async () => {
     pty.write("\x1b");
     await waitFor(text => text.includes("Turns 24/100 · Auto-compact at 95 · Retries enabled (10 min)"));
@@ -113,8 +167,6 @@ test("native ConPTY renders combined focused protections, compaction and lazy re
     expect(result).toMatchObject({ cancelled: false, timedOut: false, exitCode: 0 });
     console.log(snapshots.join("\n"));
   } finally {
-    if (!stopped) pty.kill();
-    await done;
-    terminal.dispose();
+    await close();
   }
 }, 35_000);

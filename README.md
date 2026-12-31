@@ -23,6 +23,8 @@ In `models.yml`, add any combination of these tags to the model’s `name`, not 
 
 Set `compactionModel` for `[Turn100]`. Use a separate **untagged** summarizer.
 
+Snapcompact is off by default: `[Turn100]` uses only Soft for automatic and emergency compaction. In `/settings` → **Plugins** → **cn-llm-helper**, turn **snapcompact** on to alternate Snapcompact and Soft. Changes apply on the next agent run. Manual/native OMP compaction is unchanged.
+
 ```yaml
 providers:
   xingchi-1:

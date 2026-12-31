@@ -71,7 +71,7 @@ describe("real AgentSession recovery with the bounded native Responses plugin", 
 			},
 		};
 		const f = await hostFixture({ tags: "[Turn100] [Retry]", retainedTurns: 94, vision: true,
-			tools: [tool],
+			tools: [tool], summary: { repeat: success("Retained tool context") },
 			primary: { steps: [() => {
 				const events: unknown[] = [{ type: "response.created", response: { id: "parallel" } }];
 				for (let index = 0; index < 2; index++) {
@@ -104,11 +104,12 @@ describe("real AgentSession recovery with the bounded native Responses plugin", 
 		expect(effects.sort()).toEqual(["0", "1"]);
 		expect(atCompaction).toMatchObject({ active: 0, count: 95, effects: expect.arrayContaining(effects) });
 		expect(f.events.filter(event => event.type === "manual_compaction_end" && event.errorMessage)).toEqual([]);
-		expect(f.manager.getBranch().filter(entry => entry.type === "compaction").map(entry => entry.method)).toEqual(["snapcompact"]);
+		expect(f.manager.getBranch().filter(entry => entry.type === "compaction").map(entry => entry.method)).toEqual(["soft"]);
 		expect(f.clock.pending).toBe(0);
 	}, 15_000);
-	test("one native Snapcompact limit recovery resumes exactly once without renewing plugin patience", async () => {
-		const f = await hostFixture({ tags: "[Turn100] [Retry]", retainedTurns: 12, vision: true,
+	test.each([false, true])("one native limit recovery with snapcompact=%s resumes exactly once without renewing plugin patience", async snapcompact => {
+		const f = await hostFixture({ tags: "[Turn100] [Retry]", snapcompact, retainedTurns: 12, vision: true,
+			summary: { repeat: success("Retained recovery context") },
 			primary: { steps: [http(400, undefined, "session_turn_limit_exceeded"), success("Recovered compacted response")] },
 			settings: { "retry.enabled": false, "compaction.keepRecentTokens": 1 },
 		});
@@ -118,7 +119,7 @@ describe("real AgentSession recovery with the bounded native Responses plugin", 
 		await f.session.waitForIdle();
 		expect(f.sources.get("primary")!.requests).toHaveLength(2);
 		expect(f.events.filter(event => event.type === "manual_compaction_end" && event.errorMessage)).toEqual([]);
-		expect(f.manager.getBranch().filter(entry => entry.type === "compaction").map(entry => entry.method)).toEqual(["snapcompact"]);
+		expect(f.manager.getBranch().filter(entry => entry.type === "compaction").map(entry => entry.method)).toEqual([snapcompact ? "snapcompact" : "soft"]);
 		expect(f.manager.getBranch().filter(entry => entry.type === "custom_message" && entry.customType === "cn-llm-helper:continue")).toHaveLength(1);
 		expect(f.last().content).toContainEqual(expect.objectContaining({ type: "text", text: "Recovered compacted response" }));
 		expect(f.clock.pending).toBe(0);
@@ -152,6 +153,7 @@ describe("real AgentSession recovery with the bounded native Responses plugin", 
 
 	test("repeated known-limit rejection stops after one native compaction across provider reentry", async () => {
 		const f = await hostFixture({ tags: "[Turn100] [Retry]", retainedTurns: 12, vision: true,
+			summary: { repeat: success("Retained recovery context") },
 			primary: { repeat: http(400, undefined, "session_turn_limit_exceeded") },
 			settings: { "retry.enabled": false, "compaction.keepRecentTokens": 1 },
 		});
@@ -162,7 +164,7 @@ describe("real AgentSession recovery with the bounded native Responses plugin", 
 		await f.session.waitForIdle();
 		expect(f.sources.get("primary")!.requests).toHaveLength(2);
 		expect(f.events.filter(event => event.type === "manual_compaction_end" && event.errorMessage)).toEqual([]);
-		expect(f.manager.getBranch().filter(entry => entry.type === "compaction").map(entry => entry.method)).toEqual(["snapcompact"]);
+		expect(f.manager.getBranch().filter(entry => entry.type === "compaction").map(entry => entry.method)).toEqual(["soft"]);
 		expect(f.manager.getBranch().filter(entry => entry.type === "custom_message" && entry.customType === "cn-llm-helper:continue")).toHaveLength(1);
 		expect(f.clock.pending).toBe(0);
 	}, 15_000);

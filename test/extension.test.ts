@@ -1,5 +1,5 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AuthStorage, type AssistantMessage, type Model, type StreamOptions } from "@oh-my-pi/pi-ai";
@@ -16,6 +16,8 @@ import type {
 	ExtensionUIContext,
 	ProviderModelConfig,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/manager";
+import * as paths from "@oh-my-pi/pi-utils";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import cnLlmHelper from "../src/index.ts";
@@ -66,6 +68,7 @@ let root: string;
 let auth: AuthStorage;
 let registry: ModelRegistry;
 let serial = 0;
+let restoreConfigPaths: () => void;
 const providerNames: string[] = [];
 const runners: ExtensionRunner[] = [];
 const servers: Array<Bun.Server<undefined>> = [];
@@ -88,16 +91,24 @@ interface SessionFixture {
 
 beforeAll(async () => {
 	root = mkdtempSync(join(tmpdir(), "cn-helper-extension-"));
+	const configPath = spyOn(paths, "getPluginsLockfile").mockReturnValue(join(root, "plugins.lock.json"));
+	restoreConfigPaths = () => configPath.mockRestore();
 	auth = await AuthStorage.create(join(root, "auth.db"));
 	registry = new ModelRegistry(auth, join(root, "models.yml"), { ignoreLocalModelConfig: true });
+});
+beforeEach(async () => {
+	await new PluginManager(root).setPluginSetting("cn-llm-helper", "snapcompact", true);
 });
 afterEach(async () => {
 	for (const controller of requests.splice(0)) controller.abort();
 	for (const runner of runners.splice(0)) await runner.emit({ type: "session_shutdown" });
 	for (const server of servers.splice(0)) await server.stop(true);
 	for (const provider of providerNames.splice(0)) registry.unregisterProvider(provider);
+	rmSync(join(root, "plugins.lock.json"), { force: true });
+	rmSync(join(root, ".omp"), { recursive: true, force: true });
 });
 afterAll(() => {
+	restoreConfigPaths();
 	auth.close();
 	rmSync(root, { recursive: true, force: true });
 });
@@ -734,6 +745,80 @@ describe("foreground compaction and lazy retained refresh", () => {
 		await owner.runner.emit({ type: "session_start" });
 		expect(owner.status).toBe("Turns 3/100 · Auto-compact at 95 · Retries enabled (10 min)");
 	});
+});
+
+describe("native plugin compaction settings", () => {
+	for (const trigger of ["threshold", "emergency"] as const) {
+		it(`defaults to Soft-only ${trigger} compaction without a saved setting`, async () => {
+			await new PluginManager(root).deletePluginSetting("cn-llm-helper", "snapcompact");
+			const [model] = models([{ name: "Sol [Turn100]" }]);
+			const owner = await session(model!, mainAgent, true, {
+				seed: manager => seedTurns(manager, trigger === "threshold" ? 94 : 12),
+			});
+			for (let index = 0; index < 2; index++) {
+				if (trigger === "threshold") await complete(owner);
+				else {
+					if (index) await complete(owner);
+					await owner.runner.emit({ type: "agent_end", messages: [limitFailure()] });
+				}
+				await owner.waitStatus(text => text === "Context compacted · waiting for next response");
+			}
+			expect(owner.compactions.map(options => options.mode)).toEqual(["soft", "soft"]);
+		});
+		it(`uses only Soft for ${trigger} recovery until Snapcompact is re-enabled`, async () => {
+			const config = new PluginManager(root);
+			await config.setPluginSetting("cn-llm-helper", "snapcompact", false);
+			const [model] = models([{ name: "Sol [Turn100]" }]);
+			const owner = await session(model!, mainAgent, true, {
+				seed: manager => seedTurns(manager, trigger === "threshold" ? 94 : 12),
+			});
+			const compact = async () => {
+				if (trigger === "threshold") await complete(owner);
+				else await owner.runner.emit({ type: "agent_end", messages: [limitFailure()] });
+				await owner.waitStatus(text => text === "Context compacted · waiting for next response");
+			};
+			await compact();
+			if (trigger === "emergency") await complete(owner);
+			await compact();
+			expect(owner.compactions.map(options => options.mode)).toEqual(["soft", "soft"]);
+			await config.setPluginSetting("cn-llm-helper", "snapcompact", true);
+			await owner.start();
+			if (trigger === "emergency") await complete(owner);
+			await compact();
+			expect(owner.compactions.map(options => options.mode)).toEqual(["soft", "soft", "snapcompact"]);
+		});
+		it(`does not retry failed Soft-only ${trigger} compaction on unchanged history`, async () => {
+			await new PluginManager(root).setPluginSetting("cn-llm-helper", "snapcompact", false);
+			const [model] = models([{ name: "Sol [Turn100]" }]);
+			const owner = await session(model!, mainAgent, true, {
+				seed: manager => seedTurns(manager, trigger === "threshold" ? 94 : 12),
+				compact: async () => { throw new Error("local summary failure"); },
+			});
+			const message = trigger === "threshold" ? assistant("toolUse", 1) : limitFailure();
+			if (trigger === "threshold") await complete(owner, message);
+			else await owner.runner.emit({ type: "agent_end", messages: [message] });
+			await owner.waitStatus(text => text === `Turns ${trigger === "threshold" ? 95 : 12}/100 · Auto-compact at 95`);
+			await owner.runner.emit({ type: "turn_end", turnIndex: 0, message, toolResults: [] });
+			await owner.runner.emit({ type: "agent_end", messages: [message] });
+			expect(owner.compactions.map(options => options.mode)).toEqual(["soft"]);
+			expect(owner.continuations).toEqual([]);
+			expect(owner.diagnostics.join("\n")).toContain("Soft compaction failed");
+		});
+	}
+	for (const enabled of [true, false]) {
+		it(`honors a project snapcompact=${enabled} override over the global setting`, async () => {
+			await new PluginManager(root).setPluginSetting("cn-llm-helper", "snapcompact", !enabled);
+			mkdirSync(join(root, ".omp"));
+			writeFileSync(join(root, ".omp", "plugin-overrides.json"), JSON.stringify({
+				settings: { "cn-llm-helper": { snapcompact: enabled } },
+			}));
+			const [model] = models([{ name: "Sol [Turn100]" }]);
+			const owner = await session(model!, mainAgent, true, { seed: manager => seedTurns(manager, 94) });
+			await complete(owner);
+			await owner.waitStatus(text => text === "Context compacted · waiting for next response");
+			expect(owner.compactions.map(options => options.mode)).toEqual([enabled ? "snapcompact" : "soft"]);
+		});
+	}
 });
 
 describe("recorded compaction methods and failure isolation", () => {

@@ -1,9 +1,18 @@
 {
   "name": "cn-llm-helper",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
-  "omp": { "extensions": ["./src/index.ts"] },
+  "omp": {
+    "extensions": ["./src/index.ts"],
+    "settings": {
+      "snapcompact": {
+        "type": "boolean",
+        "default": false,
+        "description": "Enable Snapcompact/Soft alternation for [Turn100] automatic and emergency compaction. Off uses Soft only."
+      }
+    }
+  },
   "scripts": {
     "check": "tsc --noEmit",
     "test:focused": "bun test ./test/codex.test.ts ./test/codex-cleanup.test.ts ./test/retry.test.ts ./test/recovery.test.ts ./test/extension.test.ts",

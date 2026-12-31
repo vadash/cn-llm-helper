@@ -3,6 +3,7 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { getPluginSettings } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/loader";
 import { createRetryStream } from "./retry.ts";
 import { hasBufferTag, hasCodexTag, hasRetryTag, hasTurnTag, isBufferModel, isRetryModel, isTurnLimitError, isTurnModel, sanitizedReason, TURN_THRESHOLD, WINDOWS } from "./protection.ts";
 import { getState, PAYLOAD_ROUTE, publishState, type RequestRoute, type SessionUpdate, subscribeState } from "./state.ts";
@@ -43,6 +44,7 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 	let current: TurnSession | undefined;
 	let unsubscribe: (() => void) | undefined;
 	let unsubscribeBus: (() => void) | undefined;
+	let snapcompact = false;
 
 	function render(): void {
 		if (!mainContext) return;
@@ -133,6 +135,11 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 		return current;
 	}
 
+	async function configure(ctx: ExtensionContext, change?: "switch"): Promise<void> {
+		snapcompact = (await getPluginSettings("cn-llm-helper", ctx.cwd)).snapcompact === true;
+		update(activate(ctx, change));
+	}
+
 	function notice(state: TurnSession, message: string, warning = false, error?: unknown): void {
 		const details = { sessionId: state.route.sessionId, agentId: state.route.agentId, method: state.compacting,
 			...(error === undefined ? {} : { status: AIError.status(error), errorId: AIError.classify(error) || undefined,
@@ -155,6 +162,7 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 			if (trigger === "emergency") notice(state, "Turn-limit recovery exhausted; returning control to native policy", true);
 			return;
 		}
+		if (!snapcompact) method = "soft";
 		state.compacting = method;
 		if (trigger === "emergency") notice(state, "Emergency turn-limit recovery started");
 		try {
@@ -196,12 +204,12 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 		}
 	}
 
-	pi.on("session_start", (_event, ctx) => update(activate(ctx, "switch")));
-	pi.on("session_switch", (_event, ctx) => update(activate(ctx, "switch")));
+	pi.on("session_start", (_event, ctx) => configure(ctx, "switch"));
+	pi.on("session_switch", (_event, ctx) => configure(ctx, "switch"));
 	pi.on("session_clear", (_event, ctx) => update(activate(ctx, "recount")));
 	pi.on("session_branch", (_event, ctx) => update(activate(ctx, "recount")));
 	pi.on("session_tree", (_event, ctx) => update(activate(ctx, "recount")));
-	pi.on("before_agent_start", (_event, ctx) => update(activate(ctx)));
+	pi.on("before_agent_start", (_event, ctx) => configure(ctx));
 	pi.on("retry_fallback_applied", (_event, ctx) => update(activate(ctx), "fallback"));
 	pi.on("before_provider_request", (event, ctx) => {
 		diagnose(ctx);
