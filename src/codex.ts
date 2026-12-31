@@ -15,7 +15,7 @@ function isUuid(value: unknown): value is string {
 	return typeof value === "string" && UUID_RE.test(value);
 }
 
-function localVersion(signal: AbortSignal): Promise<string> {
+function localVersion(signal: AbortSignal, log: Log): Promise<string> {
 	const { promise, resolve, reject } = Promise.withResolvers<string>();
 	// Windows npm installs codex.cmd, which cannot be executed without the command interpreter.
 	const windows = process.platform === "win32";
@@ -31,7 +31,11 @@ function localVersion(signal: AbortSignal): Promise<string> {
 		if (windows && child.pid) {
 			// Killing only cmd.exe leaves the npm shim's node process running.
 			execFile("taskkill", ["/pid", String(child.pid), "/T", "/F"],
-				{ windowsHide: true, timeout: 1_000, maxBuffer: 1024 }, () => {});
+				{ windowsHide: true, timeout: 1_000, maxBuffer: 1024 }, error => {
+					if (error) log.warn("cn-llm-helper: Codex CLI probe cleanup failed", {
+						reason: error.killed ? "timeout" : "taskkill failed",
+					});
+				});
 		} else child.kill("SIGKILL");
 		child.stdout?.destroy();
 		child.stderr?.destroy();
@@ -54,7 +58,7 @@ export function createCodexHeaders(log: Log, probe?: () => Promise<string>, time
 		let source = "local-cli";
 		let selected = FALLBACK_VERSION;
 		try {
-			const stdout = await Promise.race([Promise.resolve().then(() => probe ? probe() : localVersion(controller.signal)), gate.promise]);
+			const stdout = await Promise.race([Promise.resolve().then(() => probe ? probe() : localVersion(controller.signal, log)), gate.promise]);
 			const match = /^codex-cli ([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/.exec(stdout.trim());
 			if (!match) throw new Error("invalid output");
 			selected = match[1]!;

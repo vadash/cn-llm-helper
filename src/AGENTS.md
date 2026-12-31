@@ -2,7 +2,7 @@
 
 [protection.ts](protection.ts) owns model tags and retry limits. Match `[Retry]`, `[Turn100]`, `[Buffer]` and `[Codex]` independently in the display name, ignoring case. Never infer them from IDs, providers or `[INF]`. Untagged models stay native, even on a hooked provider. Warn on tagged non-Responses transports and leave them native.
 
-`[Codex]` adds generation headers only; remote compaction stays native. Preserve valid supplied identity and OMP parent-cache affinity. Generate missing turn metadata once per stream invocation, reuse it across retries, and keep installation identity per extension instance without persistence. Share one cancellably awaited, two-second local CLI version probe; cache success or `0.156.1` fallback. Missing owning session ID stays native with one warning per model. Never log CLI output or credential-bearing diagnostics.
+`[Codex]` supports generation headers on custom Anyrouter and Xingchi Responses providers; built-in OpenAI/Copilot identity overrides are outside its scope. Remote compaction stays native. Preserve valid supplied identity and OMP parent-cache affinity. Generate missing turn metadata once per stream invocation, reuse it across retries, and keep installation identity per extension instance without persistence. Share one cancellably awaited, two-second local CLI version probe; cache success or `0.156.1` fallback. Windows process-tree cleanup has a separate one-second bound and reports sanitized failures without delaying generation. Missing owning session ID stays native with one warning per model. Never log CLI output or credential-bearing diagnostics.
 
 ## Request ownership
 

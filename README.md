@@ -12,7 +12,7 @@ omp install https://github.com/vadash/cn-llm-helper
 
 In `models.yml`, add any combination of these tags to the model’s `name`, not its `id`. Tags are case-insensitive.
 
-- `[Codex]` supplies Codex-compatible generation headers for direct upstream connections, without the proxy hop. Works independently of the other tags.
+- `[Codex]` supplies Codex-compatible generation headers for direct Anyrouter and Xingchi connections, without the proxy hop. Works independently of the other tags. Built-in OpenAI/Copilot provider identities are outside its scope.
 - `[Retry]` retries for up to 10 minutes after the first failure (5 for subagents).
 - `[Turn100]` compacts at 95 retained assistant responses to avoid the 100-turn limit.
 - `[Buffer]` holds each response until it validates. Instead of live output, the footer shows elapsed time and estimated tokens received (roughly 1K tokens per 4 KB).

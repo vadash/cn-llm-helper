@@ -6,7 +6,7 @@
   "omp": { "extensions": ["./src/index.ts"] },
   "scripts": {
     "check": "tsc --noEmit",
-    "test:focused": "bun test ./test/codex.test.ts ./test/retry.test.ts ./test/recovery.test.ts ./test/extension.test.ts",
+    "test:focused": "bun test ./test/codex.test.ts ./test/codex-cleanup.test.ts ./test/retry.test.ts ./test/recovery.test.ts ./test/extension.test.ts",
     "test:host": "bun test ./test/install.test.ts ./test/host.test.ts ./test/worker.test.ts",
     "test:pty": "bun test ./test/pty.test.ts",
     "test": "bun run test:focused && bun run test:host && bun run test:pty"
