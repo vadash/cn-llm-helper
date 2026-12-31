@@ -242,6 +242,25 @@ function request(owner: SessionFixture, model: Model, options: StreamOptions = {
 	});
 }
 
+it("registers Codex-only providers through the extension lifecycle without affecting an untagged model", async () => {
+	const [tagged, plain] = models([{ name: "Direct [Codex]" }, { name: "Native" }]);
+	const owner = await session(tagged!);
+	const headers: Headers[] = [];
+	for (const selected of [tagged!, plain!]) {
+		const response = request(owner, selected, { fetch: (async (_input, init) => {
+			headers.push(new Headers(init?.headers));
+			return success("direct lifecycle");
+		}) as NonNullable<StreamOptions["fetch"]> });
+		expect((await response.result()).content).toContainEqual(expect.objectContaining({ text: "direct lifecycle" }));
+	}
+	expect(headers[0]!.get("user-agent")).toMatch(/^codex-tui\/\d+\.\d+\.\d+/);
+	expect(headers[0]!.get("originator")).toBe("codex-tui");
+	expect(headers[0]!.get("x-codex-turn-metadata")).not.toBeNull();
+	expect(headers[1]!.has("x-codex-turn-metadata")).toBe(false);
+	expect(headers[1]!.has("originator")).toBe(false);
+	expect(owner.status).toBeUndefined();
+});
+
 function useClock(model: Model, clock: Clock): void {
 	registry.registerProvider(model.provider, { stream: createRetryStream({ debug() {}, warn() {}, error() {} }, clock) });
 }

@@ -4,7 +4,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { createRetryStream } from "./retry.ts";
-import { hasBufferTag, hasRetryTag, hasTurnTag, isBufferModel, isRetryModel, isTurnLimitError, isTurnModel, sanitizedReason, TURN_THRESHOLD, WINDOWS } from "./protection.ts";
+import { hasBufferTag, hasCodexTag, hasRetryTag, hasTurnTag, isBufferModel, isRetryModel, isTurnLimitError, isTurnModel, sanitizedReason, TURN_THRESHOLD, WINDOWS } from "./protection.ts";
 import { getState, PAYLOAD_ROUTE, publishState, type RequestRoute, type SessionUpdate, subscribeState } from "./state.ts";
 import { type CompactMethod, RetainedHistory, successful } from "./turns.ts";
 
@@ -91,7 +91,7 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 
 	function register(ctx: ExtensionContext): void {
 		for (const model of ctx.modelRegistry.getAll()) {
-			if ((!isRetryModel(model) && !isTurnModel(model) && !isBufferModel(model)) || providers.has(model.provider)) continue;
+			if ((!isRetryModel(model) && !isTurnModel(model) && !isBufferModel(model) && !hasCodexTag(model)) || providers.has(model.provider)) continue;
 			providers.add(model.provider);
 			// Worker registries mirror main hooks; a local closure cannot cross their request bridge.
 			if (isMainThread) pi.registerProvider(model.provider, { stream });

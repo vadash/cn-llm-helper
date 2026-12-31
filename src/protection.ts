@@ -19,6 +19,10 @@ export function sanitizedReason(message?: string): string | undefined {
 	return "Upstream request failed";
 }
 
+export function hasCodexTag(model: Pick<Model, "name">): boolean {
+	return /\[codex\]/i.test(model.name);
+}
+
 export function hasRetryTag(model: Pick<Model, "name">): boolean {
 	return /\[retry\]/i.test(model.name);
 }

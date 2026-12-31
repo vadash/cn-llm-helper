@@ -9,6 +9,7 @@ import {
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { ResponseBuffer } from "./buffer";
+import { createCodexHeaders } from "./codex";
 import { emptyStop, hasBufferTag, hasRetryTag, hasTurnTag, internalFailure, isBufferModel, isRetryModel, isTurnLimitError, isTurnModel, sanitizedReason } from "./protection";
 import { PAYLOAD_ROUTE, publishState, type RequestRoute, RequestStatus } from "./state";
 import { abortable, type RetryRuntime, RetryTiming, runtime, sleep } from "./timing";
@@ -70,8 +71,10 @@ function meaningful(event: AssistantMessageEvent): boolean {
 	}
 }
 
-export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNullable<ProviderHooks["stream"]> {
+export function createRetryStream(log: Log, time: RetryRuntime = runtime, codexVersion?: () => Promise<string>): NonNullable<ProviderHooks["stream"]> {
+	const codexHeaders = createCodexHeaders(log, codexVersion, time);
 	return (model, context, options = {}) => {
+		const pendingCodexHeaders = options.signal?.aborted ? undefined : codexHeaders(model, options);
 		const side = options.parentSessionId !== undefined || options.forkEffortControls === true
 			|| options.anthropicCompaction !== undefined || options.codexCompaction !== undefined;
 		const protectedModel = isRetryModel(model);
@@ -321,6 +324,11 @@ export function createRetryStream(log: Log, time: RetryRuntime = runtime): NonNu
 		void (async () => {
 			try {
 				if (caller?.aborted) throw caller.reason;
+				if (pendingCodexHeaders) {
+					const headers = await abortable(pendingCodexHeaders, lifetime);
+					options = { ...options, headers };
+					base.headers = headers;
+				}
 				const discovery = await consume(nativeStream(model, context, { ...base, signal: lifetime }), lifetime);
 				if (!recovery || localFailed) {
 					if (!discovery) throw new Error("Native stream ended without a result");

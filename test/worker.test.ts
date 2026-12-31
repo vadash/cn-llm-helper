@@ -53,7 +53,7 @@ function find(id: string, selectedProvider = provider): Model {
 }
 
 function installClock() {
-	const stream = createRetryStream({ debug() {}, warn() {}, error() {} }, clock);
+	const stream = createRetryStream({ debug() {}, warn() {}, error() {} }, clock, async () => "codex-cli 0.160.0\n");
 	registry.registerProvider(provider, {
 		stream: (model, context, options) => stream(model, context, {
 			...options,
@@ -114,7 +114,8 @@ beforeEach(async () => {
 		models: [...definitions, { id: "summary", name: "Untagged summary" },
 			{ id: "turn-child", name: "Worker [Turn100] [Retry]" },
 			{ id: "turn-nested", name: "Nested [tUrN100]" },
-			{ id: "turn-tools", name: "Tools [Turn100] [Retry]" }].map(modelConfig),
+			{ id: "turn-tools", name: "Tools [Turn100] [Retry]" },
+			{ id: "codex-only", name: "Codex [cOdEx]" }].map(modelConfig),
 	});
 	registry.registerProvider(nativeProvider, {
 		baseUrl, api: "openai-responses", apiKey: "local-worker-test-only",
@@ -150,6 +151,29 @@ afterAll(() => {
 });
 
 describe("native worker mirror and plugin lifecycle", () => {
+	it("keeps Codex worker and side identities separate while leaving the shared provider native for untagged models", async () => {
+		installClock();
+		const owner = "11111111-1111-4111-8111-111111111111";
+		const side = "22222222-2222-4222-8222-222222222222";
+		await bridge!.probe.open(registry, bus, root, "codex-worker", 1, provider, "codex-only");
+		expect((await request("codex-worker", "codex-only", { providerSessionId: owner })).text).toBe("worker answer");
+		expect((await request("codex-worker", "codex-only", { providerSessionId: side, parentSessionId: owner })).text).toBe("worker answer");
+		expect((await request("codex-worker", "summary")).text).toBe("worker answer");
+		const [ordinary, fork, native] = payloads;
+		expect(ordinary!.headers.get("user-agent")).toContain("codex-tui/0.160.0");
+		expect(ordinary!.headers.get("session-id")).toBe(owner);
+		expect(fork!.headers.get("session-id")).toBe(owner);
+		expect(fork!.headers.get("thread-id")).toBe(side);
+		expect(fork!.headers.get("x-client-request-id")).toBe(side);
+		const firstMetadata = JSON.parse(ordinary!.headers.get("x-codex-turn-metadata")!);
+		const sideMetadata = JSON.parse(fork!.headers.get("x-codex-turn-metadata")!);
+		expect(sideMetadata.session_id).toBe(side);
+		expect(sideMetadata.installation_id).toBe(firstMetadata.installation_id);
+		expect(sideMetadata.turn_id).not.toBe(firstMetadata.turn_id);
+		expect(native!.headers.has("x-codex-turn-metadata")).toBe(false);
+		expect(native!.headers.has("originator")).toBe(false);
+		expect(payloads.every(payload => !Object.hasOwn(payload.body, PAYLOAD_ROUTE))).toBe(true);
+	});
 	it("does not start maintenance or continuation when a real worker is stopped in its 95th tool batch", async () => {
 		const started = Promise.withResolvers<void>();
 		const unsubscribe = bus.on("cn-test:tool-started", () => started.resolve());

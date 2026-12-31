@@ -12,13 +12,16 @@ omp install https://github.com/vadash/cn-llm-helper
 
 In `models.yml`, add any combination of these tags to the model’s `name`, not its `id`. Tags are case-insensitive.
 
+- `[Codex]` supplies Codex-compatible generation headers for direct upstream connections, without the proxy hop. Works independently of the other tags.
 - `[Retry]` retries for up to 10 minutes after the first failure (5 for subagents).
 - `[Turn100]` compacts at 95 retained assistant responses to avoid the 100-turn limit.
 - `[Buffer]` holds each response until it validates. Instead of live output, the footer shows elapsed time and estimated tokens received (roughly 1K tokens per 4 KB).
 
 `[Buffer]` alone keeps native retries. Add `[Retry]` to retry interrupted text, thinking or local tool calls before delivery. A valid text answer still ends the turn normally. Truncated output, failures with possible remote effects, and responses exceeding 8 MiB of output or 131,072 events stop delivery without replay.
 
-Set `compactionModel` on each tagged model. Use a separate **untagged** summarizer.
+`[Codex]` uses the local `codex --version`, checked once with a two-second limit; failure falls back to `0.156.1`. It preserves valid supplied Codex headers and OMP session identities. The User-Agent uses the fixed Windows/WindowsTerminal compatibility fingerprint. Remote compaction is not covered: omit `remoteCompaction.enabled: true` when replacing the proxy.
+
+Set `compactionModel` for `[Turn100]`. Use a separate **untagged** summarizer.
 
 ```yaml
 providers:
@@ -29,7 +32,7 @@ providers:
     models:
     - id: "gpt-6.3-astra"
       input: [ "text", "image" ]
-      name: "gpt-6.3-astra @ xingchi [Retry] [Turn100] [Buffer]"
+      name: "gpt-6.3-astra @ xingchi [Codex] [Retry] [Turn100] [Buffer]"
       compactionModel: opencode-go/deepseek-v4.1-flash:high
       reasoning: true
       thinking:
@@ -41,6 +44,4 @@ providers:
       maxTokens: 100000
       compat:
         statefulResponses: false
-      remoteCompaction:
-        enabled: true
 ```
