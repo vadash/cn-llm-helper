@@ -724,7 +724,6 @@ describe("foreground compaction and lazy retained refresh", () => {
 		const owner = await session(model!, mainAgent, true, { seed: manager => seedTurns(manager, 94) });
 		await complete(owner, assistant("toolUse", 1));
 		await owner.waitStatus(text => text === "Context compacted · waiting for next response");
-		await owner.runner.emit({ type: "agent_end", messages: [] });
 		expect(owner.compactions).toHaveLength(1);
 		await complete(owner, assistant("toolUse", 1));
 		await owner.waitStatus(text => text === "Context compacted · waiting for next response");
@@ -759,7 +758,7 @@ describe("native plugin compaction settings", () => {
 				if (trigger === "threshold") await complete(owner);
 				else {
 					if (index) await complete(owner);
-					await owner.runner.emit({ type: "agent_end", messages: [limitFailure()] });
+					await owner.runner.emit({ type: "turn_end", turnIndex: 0, message: limitFailure(), toolResults: [] });
 				}
 				await owner.waitStatus(text => text === "Context compacted · waiting for next response");
 			}
@@ -774,7 +773,7 @@ describe("native plugin compaction settings", () => {
 			});
 			const compact = async () => {
 				if (trigger === "threshold") await complete(owner);
-				else await owner.runner.emit({ type: "agent_end", messages: [limitFailure()] });
+				else await owner.runner.emit({ type: "turn_end", turnIndex: 0, message: limitFailure(), toolResults: [] });
 				await owner.waitStatus(text => text === "Context compacted · waiting for next response");
 			};
 			await compact();
@@ -796,10 +795,9 @@ describe("native plugin compaction settings", () => {
 			});
 			const message = trigger === "threshold" ? assistant("toolUse", 1) : limitFailure();
 			if (trigger === "threshold") await complete(owner, message);
-			else await owner.runner.emit({ type: "agent_end", messages: [message] });
+			else await owner.runner.emit({ type: "turn_end", turnIndex: 0, message, toolResults: [] });
 			await owner.waitStatus(text => text === `Turns ${trigger === "threshold" ? 95 : 12}/100 · Auto-compact at 95`);
 			await owner.runner.emit({ type: "turn_end", turnIndex: 0, message, toolResults: [] });
-			await owner.runner.emit({ type: "agent_end", messages: [message] });
 			expect(owner.compactions.map(options => options.mode)).toEqual(["soft"]);
 			expect(owner.continuations).toEqual([]);
 			expect(owner.diagnostics.join("\n")).toContain("Soft compaction failed");
@@ -882,7 +880,6 @@ describe("recorded compaction methods and failure isolation", () => {
 		expect(owner.diagnostics.join("\n")).toContain("Soft compaction failed");
 		for (let index = 0; index < 3; index++) {
 			await owner.runner.emit({ type: "turn_end", turnIndex: index, message: batch, toolResults: [] });
-			await owner.runner.emit({ type: "agent_end", messages: [batch] });
 		}
 		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact", "soft"]);
 		await complete(owner);
@@ -906,27 +903,25 @@ describe("recorded compaction methods and failure isolation", () => {
 });
 
 describe("session-local one-shot emergency recovery", () => {
-	it("recovers once across provider re-entry, ignores native-owned continuation, and renews after later success", async () => {
+	it("recovers once at turn end across provider re-entry and renews after later success", async () => {
 		const [model] = models([{ name: "Astra [Turn100] [Retry]" }]);
 		const owner = await session(model!, mainAgent, true, { seed: manager => seedTurns(manager, 12) });
 		const failure = limitFailure();
 		await owner.runner.emit({ type: "message_end", message: failure });
 		expect(owner.compactions).toEqual([]);
-		await owner.runner.emit({ type: "agent_end", messages: [failure], willContinue: true });
-		expect(owner.compactions).toEqual([]);
-		await owner.runner.emit({ type: "agent_end", messages: [failure] });
+		await owner.runner.emit({ type: "turn_end", turnIndex: 0, message: failure, toolResults: [] });
 		await owner.waitStatus(text => text?.startsWith("Context compacted") === true);
 		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact"]);
 		expect(owner.continuations).toHaveLength(1);
 		await owner.start();
 		await owner.runner.emitBeforeProviderRequest({}, model);
-		await owner.runner.emit({ type: "agent_end", messages: [limitFailure()] });
+		await owner.runner.emit({ type: "turn_end", turnIndex: 0, message: limitFailure(), toolResults: [] });
 		expect(owner.compactions).toHaveLength(1);
 		expect(owner.continuations).toHaveLength(1);
 		expect(owner.diagnostics.join("\n")).toContain("Turn-limit recovery exhausted");
 		await complete(owner, assistant("toolUse", 2));
 		expect(owner.status).toBe("Turns 13/100 · Auto-compact at 95 · Retries enabled (10 min)");
-		await owner.runner.emit({ type: "agent_end", messages: [limitFailure()] });
+		await owner.runner.emit({ type: "turn_end", turnIndex: 0, message: limitFailure(), toolResults: [] });
 		await owner.waitStatus(text => text?.startsWith("Context compacted") === true);
 		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact", "soft"]);
 		expect(owner.continuations).toHaveLength(2);
@@ -936,10 +931,10 @@ describe("session-local one-shot emergency recovery", () => {
 		const owner = await session(model!, mainAgent, true, {
 			seed: manager => seedTurns(manager, 12), compact: async () => { throw new Error("private summary failure"); },
 		});
-		await owner.runner.emit({ type: "agent_end", messages: [limitFailure()] });
+		await owner.runner.emit({ type: "turn_end", turnIndex: 0, message: limitFailure(), toolResults: [] });
 		await owner.waitStatus(text => text === "Turns 12/100 · Auto-compact at 95");
 		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact", "soft"]);
-		await owner.runner.emit({ type: "agent_end", messages: [limitFailure()] });
+		await owner.runner.emit({ type: "turn_end", turnIndex: 0, message: limitFailure(), toolResults: [] });
 		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact", "soft"]);
 		expect(owner.continuations).toEqual([]);
 		expect(owner.diagnostics.join("\n")).toContain("Soft compaction failed");
@@ -954,7 +949,7 @@ describe("session-local one-shot emergency recovery", () => {
 		it(`leaves ${label} to native policy without replay`, async () => {
 			const [model] = models([{ name: "Astra [Turn100] [Retry]" }]);
 			const owner = await session(model!, mainAgent, true, { seed: manager => seedTurns(manager, 12) });
-			await owner.runner.emit({ type: "agent_end", messages: [build()] });
+			await owner.runner.emit({ type: "turn_end", turnIndex: 0, message: build(), toolResults: [] });
 			expect(owner.compactions).toEqual([]);
 			expect(owner.continuations).toEqual([]);
 		});
@@ -964,14 +959,14 @@ describe("session-local one-shot emergency recovery", () => {
 		const owner = await session(both!);
 		owner.select(native!);
 		await owner.runner.emit({ type: "retry_fallback_applied", from: "primary", to: "native", role: "main" });
-		await owner.runner.emit({ type: "agent_end", messages: [limitFailure()] });
+		await owner.runner.emit({ type: "turn_end", turnIndex: 0, message: limitFailure(), toolResults: [] });
 		expect(owner.compactions).toEqual([]);
 		expect(owner.status).toBeUndefined();
 	});
 	it("keeps known-limit lifecycle errors native without the independent turn tag", async () => {
 		const [retry] = models([{ name: "Astra [Retry]" }]);
 		const owner = await session(retry!);
-		await owner.runner.emit({ type: "agent_end", messages: [limitFailure()] });
+		await owner.runner.emit({ type: "turn_end", turnIndex: 0, message: limitFailure(), toolResults: [] });
 		expect(owner.compactions).toEqual([]);
 		expect(owner.status).toBe("Retries enabled · 10 min limit");
 	});

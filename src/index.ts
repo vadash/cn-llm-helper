@@ -230,7 +230,12 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 	});
 	pi.on("turn_end", (event, ctx) => {
 		const state = activate(ctx);
-		if (state.compacting || !successful(event.message)) return;
+		if (state.compacting) return;
+		if (isTurnModel(ctx.model) && event.message.role === "assistant" && isTurnLimitError(event.message) && !replayUnsafe(event.message)) {
+			void compact(state, "emergency", true);
+			return;
+		}
+		if (!successful(event.message)) return;
 		const history = state.history.afterResponse(ctx.sessionManager.getBranch());
 		if (!history) return;
 		state.history = history;
@@ -239,12 +244,6 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 			// Notifications do not hold the loop's persistence/abort barrier.
 			void compact(state, "threshold", event.message.stopReason === "toolUse");
 		}
-	});
-	pi.on("agent_end", (event, ctx) => {
-		if (event.willContinue || !isTurnModel(ctx.model)) return;
-		const message = event.messages.findLast((candidate): candidate is AssistantMessage => candidate.role === "assistant");
-		if (!message || !isTurnLimitError(message) || replayUnsafe(message)) return;
-		void compact(activate(ctx), "emergency", true);
 	});
 	pi.on("agent_view_changed", (event, ctx) => {
 		attachUI(ctx);

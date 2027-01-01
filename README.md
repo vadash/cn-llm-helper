@@ -14,7 +14,7 @@ In `models.yml`, add any combination of these tags to the model’s `name`, not 
 
 - `[Codex]` supplies Codex-compatible generation headers for direct Anyrouter and Xingchi connections, without the proxy hop. Works independently of the other tags. Built-in OpenAI/Copilot provider identities are outside its scope.
 - `[Retry]` retries for up to 10 minutes after the first failure (5 for subagents).
-- `[Turn100]` compacts at 95 retained assistant responses. After successful Snapcompact or Soft compaction, it starts a fresh provider identity while preserving your local conversation.
+- `[Turn100]` compacts at 95 retained assistant responses. An upstream `session_turn_limit_exceeded` rejection gets one emergency compaction and continuation before native model fallback. After successful Snapcompact or Soft compaction, it starts a fresh provider identity while preserving your local conversation.
 - `[Buffer]` holds each response until it validates. Instead of live output, the footer shows elapsed time and estimated tokens received (roughly 1K tokens per 4 KB).
 
 `[Buffer]` alone keeps native retries. Add `[Retry]` to retry interrupted text, thinking or local tool calls before delivery. A valid text answer still ends the turn normally. Truncated output, failures with possible remote effects, and responses exceeding 8 MiB of output or 131,072 events stop delivery without replay.

@@ -107,17 +107,23 @@ describe("real AgentSession recovery with the bounded native Responses plugin", 
 		expect(f.manager.getBranch().filter(entry => entry.type === "compaction").map(entry => entry.method)).toEqual(["soft"]);
 		expect(f.clock.pending).toBe(0);
 	}, 15_000);
-	test.each([false, true])("one native limit recovery with snapcompact=%s resumes exactly once without renewing plugin patience", async snapcompact => {
-		const f = await hostFixture({ tags: "[Turn100] [Retry]", snapcompact, retainedTurns: 12, vision: true,
+	test.each([false, true].flatMap(snapcompact => ["[Turn100]", "[Turn100] [Retry]", "[Turn100] [Retry] [Buffer]"].map(tags => ({ snapcompact, tags }))))("turn-limit recovery with snapcompact=$snapcompact and $tags compacts before native fallback and resumes exactly once", async ({ snapcompact, tags }) => {
+		const f = await hostFixture({ tags, snapcompact, retainedTurns: 12, vision: true,
 			summary: { repeat: success("Retained recovery context") },
-			primary: { steps: [http(400, undefined, "session_turn_limit_exceeded"), success("Recovered compacted response")] },
-			settings: { "retry.enabled": false, "compaction.keepRecentTokens": 1 },
+			primary: { steps: [() => Response.json({ error: {
+				message: "当前会话模型已回复 100 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续，或输入 /new 新开会话；其他客户端请新建对话。This conversation has reached 100 model turns. Run /compact to continue with a summarized context, or /new to start a new session.",
+				type: "invalid_request_error", code: "session_turn_limit_exceeded",
+			} }, { status: 400 }), success("Recovered compacted response")] },
+			fallback: { steps: [success("Must not bypass compaction")] },
+			settings: { "compaction.keepRecentTokens": 1 },
 		});
 		const recovered = afterAssistant(f, message => message.content.some(part => part.type === "text" && part.text === "Recovered compacted response"));
 		await f.run();
 		await recovered;
 		await f.session.waitForIdle();
 		expect(f.sources.get("primary")!.requests).toHaveLength(2);
+		expect(f.sources.get("fallback")!.requests).toHaveLength(0);
+		expect(f.events.filter(event => event.type === "retry_fallback_applied")).toEqual([]);
 		expect(f.events.filter(event => event.type === "manual_compaction_end" && event.errorMessage)).toEqual([]);
 		expect(f.manager.getBranch().filter(entry => entry.type === "compaction").map(entry => entry.method)).toEqual([snapcompact ? "snapcompact" : "soft"]);
 		expect(f.manager.getBranch().filter(entry => entry.type === "custom_message" && entry.customType === "cn-llm-helper:continue")).toHaveLength(1);
@@ -151,21 +157,25 @@ describe("real AgentSession recovery with the bounded native Responses plugin", 
 		expect(f.sources.get("summary")!.requests.every(request => !request.headers.has("x-codex-turn-metadata"))).toBe(true);
 	}, 15_000);
 
-	test("repeated known-limit rejection stops after one native compaction across provider reentry", async () => {
+	test.each([false, true])("repeated known-limit rejection allows only one compaction before returning to native retry=%s policy", async nativeRetry => {
 		const f = await hostFixture({ tags: "[Turn100] [Retry]", retainedTurns: 12, vision: true,
 			summary: { repeat: success("Retained recovery context") },
 			primary: { repeat: http(400, undefined, "session_turn_limit_exceeded") },
-			settings: { "retry.enabled": false, "compaction.keepRecentTokens": 1 },
+			fallback: { steps: [success("Native fallback after repeated limit")] },
+			settings: { "retry.enabled": nativeRetry, "compaction.keepRecentTokens": 1 },
 		});
 		let failures = 0;
 		const rejected = afterAssistant(f, message => message.errorMessage?.includes("session_turn_limit_exceeded") === true && ++failures === 2);
+		const fallback = nativeRetry ? afterAssistant(f, message => message.content.some(part => part.type === "text" && part.text === "Native fallback after repeated limit")) : undefined;
 		await f.run();
 		await rejected;
+		await fallback;
 		await f.session.waitForIdle();
 		expect(f.sources.get("primary")!.requests).toHaveLength(2);
 		expect(f.events.filter(event => event.type === "manual_compaction_end" && event.errorMessage)).toEqual([]);
 		expect(f.manager.getBranch().filter(entry => entry.type === "compaction").map(entry => entry.method)).toEqual(["soft"]);
 		expect(f.manager.getBranch().filter(entry => entry.type === "custom_message" && entry.customType === "cn-llm-helper:continue")).toHaveLength(1);
+		expect(f.sources.get("fallback")!.requests).toHaveLength(nativeRetry ? 1 : 0);
 		expect(f.clock.pending).toBe(0);
 	}, 15_000);
 
