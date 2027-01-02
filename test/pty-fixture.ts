@@ -9,7 +9,6 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { ExtensionAgentIdentity } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import { getPluginSettings, PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -26,10 +25,6 @@ import { seedHistory } from "./history";
 
 const root = mkdtempSync(path.join(tmpdir(), "cn-helper-pty-"));
 process.env.PI_CODING_AGENT_DIR = path.join(root, "agent");
-if (process.argv.includes("--settings")) {
-  process.chdir(root);
-  await new PluginManager(root).link(path.resolve(import.meta.dir, ".."));
-}
 await Settings.init({ inMemory: true, cwd: root });
 initTheme();
 const settings = Settings.isolated({ "startup.quiet": true, "compaction.enabled": false, "compaction.keepRecentTokens": 1, "git.enabled": false });
@@ -72,10 +67,6 @@ async function makeSession(id: string, child: boolean, taggedModel = true, withP
         description: "Focus a local test session", handler: async () => { await mode.focusAgentSession(target); },
       });
     }
-    pi.registerCommand("cn-read-settings", { description: "Read persisted native plugin settings", handler: async (_args, ctx) => {
-      const persisted = await getPluginSettings("cn-llm-helper", ctx.cwd);
-      ctx.ui.notify(`Native snapcompact: ${JSON.stringify(persisted.snapcompact)}`, "info");
-    } });
     pi.registerCommand("cn-hidden", { description: "Hide extension status", handler: async () => {
       mode.statusLine.previewSettings({ showHookStatus: false });
     } });

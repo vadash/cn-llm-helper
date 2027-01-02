@@ -107,8 +107,8 @@ describe("real AgentSession recovery with the bounded native Responses plugin", 
 		expect(f.manager.getBranch().filter(entry => entry.type === "compaction").map(entry => entry.method)).toEqual(["soft"]);
 		expect(f.clock.pending).toBe(0);
 	}, 15_000);
-	test.each([false, true].flatMap(snapcompact => ["[Turn100]", "[Turn100] [Retry]", "[Turn100] [Retry] [Buffer]"].map(tags => ({ snapcompact, tags }))))("turn-limit recovery with snapcompact=$snapcompact and $tags compacts before native fallback and resumes exactly once", async ({ snapcompact, tags }) => {
-		const f = await hostFixture({ tags, snapcompact, retainedTurns: 12, vision: true,
+	test.each(["[Turn100]", "[Turn100] [Retry]", "[Turn100] [Retry] [Buffer]"])("turn-limit recovery with %s compacts before native fallback and resumes exactly once", async tags => {
+		const f = await hostFixture({ tags, retainedTurns: 12, vision: true,
 			summary: { repeat: success("Retained recovery context") },
 			primary: { steps: [() => Response.json({ error: {
 				message: "当前会话模型已回复 100 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续，或输入 /new 新开会话；其他客户端请新建对话。This conversation has reached 100 model turns. Run /compact to continue with a summarized context, or /new to start a new session.",
@@ -125,13 +125,13 @@ describe("real AgentSession recovery with the bounded native Responses plugin", 
 		expect(f.sources.get("fallback")!.requests).toHaveLength(0);
 		expect(f.events.filter(event => event.type === "retry_fallback_applied")).toEqual([]);
 		expect(f.events.filter(event => event.type === "manual_compaction_end" && event.errorMessage)).toEqual([]);
-		expect(f.manager.getBranch().filter(entry => entry.type === "compaction").map(entry => entry.method)).toEqual([snapcompact ? "snapcompact" : "soft"]);
+		expect(f.manager.getBranch().filter(entry => entry.type === "compaction").map(entry => entry.method)).toEqual(["soft"]);
 		expect(f.manager.getBranch().filter(entry => entry.type === "custom_message" && entry.customType === "cn-llm-helper:continue")).toHaveLength(1);
 		expect(f.last().content).toContainEqual(expect.objectContaining({ type: "text", text: "Recovered compacted response" }));
 		expect(f.clock.pending).toBe(0);
 	}, 15_000);
 
-	test.each(["snapcompact", "soft"] as const)("%s starts a new wire identity without changing the local session or breaking /fresh", async method => {
+	test("Soft compaction starts a new wire identity without changing the local session or breaking /fresh", async () => {
 		const f = await hostFixture({ tags: "[Turn100] [Retry] [Codex]", retainedTurns: 12, vision: true,
 			primary: { repeat: success("Identity preserved locally") }, summary: { repeat: success("Compacted context") },
 			settings: { "retry.enabled": false, "compaction.keepRecentTokens": 1 },
@@ -140,7 +140,7 @@ describe("real AgentSession recovery with the bounded native Responses plugin", 
 		const persisted = f.manager.getSessionId();
 		const sent = f.sources.get("primary")!.requests;
 		const before = sent[0]!.headers.get("session-id");
-		await f.session.compact(undefined, { mode: method, suppressContinuation: true });
+		await f.session.compact(undefined, { mode: "soft", suppressContinuation: true });
 		await f.run();
 		const rotated = sent[1]!.headers.get("session-id");
 		expect(rotated).not.toBe(before);

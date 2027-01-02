@@ -4,8 +4,6 @@ import { assistantTurnProducedOutput } from "@oh-my-pi/pi-coding-agent/session/m
 import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { EMERGENCY_LIMIT, TURN_THRESHOLD } from "./protection";
 
-export type CompactMethod = "snapcompact" | "soft";
-
 export function successful(message: AgentMessage): message is AssistantMessage {
 	return message.role === "assistant" && assistantTurnProducedOutput(message);
 }
@@ -14,7 +12,6 @@ export class RetainedHistory {
 	readonly turns: number = 0;
 	providerEpoch?: string;
 	pendingRefresh = false;
-	private method: CompactMethod = "snapcompact";
 	private blocked = false;
 	private readonly responseId?: string;
 	private compactionId?: string;
@@ -31,7 +28,7 @@ export class RetainedHistory {
 			}
 			if (entry.type !== "compaction") continue;
 			compaction = index;
-			this.rememberMethod(entry);
+			if (entry.method === "soft") this.providerEpoch = entry.id;
 		}
 		let start = reset + 1;
 		if (compaction > reset) {
@@ -50,18 +47,11 @@ export class RetainedHistory {
 		}
 	}
 
-	private rememberMethod(entry: CompactionEntry): void {
-		if (entry.method === "snapcompact") this.method = "soft";
-		else if (entry.method === "soft") this.method = "snapcompact";
-		else return;
-		this.providerEpoch = entry.id;
-	}
-
 	compacted(entry?: CompactionEntry): boolean {
 		if (entry) {
 			if (entry.id === this.compactionId) return false;
 			this.compactionId = entry.id;
-			this.rememberMethod(entry);
+			if (entry.method === "soft") this.providerEpoch = entry.id;
 		}
 		this.pendingRefresh = true;
 		this.blocked = false;
@@ -74,17 +64,16 @@ export class RetainedHistory {
 		if (next.responseId && next.responseId !== this.responseId) return next;
 	}
 
-	beginCompaction(trigger: "threshold" | "emergency"): CompactMethod | undefined {
-		if (this.blocked) return;
+	beginCompaction(trigger: "threshold" | "emergency"): boolean {
+		if (this.blocked) return false;
 		if (trigger === "emergency") {
-			if (this.emergencies >= EMERGENCY_LIMIT) return;
+			if (this.emergencies >= EMERGENCY_LIMIT) return false;
 			this.emergencies++;
-		} else if (this.pendingRefresh || this.turns < TURN_THRESHOLD) return;
-		return this.method;
+		} else if (this.pendingRefresh || this.turns < TURN_THRESHOLD) return false;
+		return true;
 	}
 
-	failed(step: CompactMethod | "continuation"): CompactMethod | undefined {
-		if (step === "snapcompact") return "soft";
+	failed(): void {
 		this.blocked = true;
 	}
 }

@@ -3,11 +3,10 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import { getPluginSettings } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/loader";
 import { createRetryStream } from "./retry.ts";
 import { hasBufferTag, hasCodexTag, hasRetryTag, hasTurnTag, isBufferModel, isRetryModel, isTurnLimitError, isTurnModel, sanitizedReason, TURN_THRESHOLD, WINDOWS } from "./protection.ts";
 import { getState, PAYLOAD_ROUTE, publishState, type RequestRoute, type SessionUpdate, subscribeState } from "./state.ts";
-import { type CompactMethod, RetainedHistory, successful } from "./turns.ts";
+import { RetainedHistory, successful } from "./turns.ts";
 
 const STATUS_KEY = "cn-llm-helper";
 const STATE_CHANNEL = "cn-llm-helper:state";
@@ -17,7 +16,7 @@ type TurnSession = {
 	route: RequestRoute;
 	lifetime: AbortController;
 	history: RetainedHistory;
-	compacting: CompactMethod | false;
+	compacting: boolean;
 	runSignal?: AbortSignal;
 };
 
@@ -44,7 +43,6 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 	let current: TurnSession | undefined;
 	let unsubscribe: (() => void) | undefined;
 	let unsubscribeBus: (() => void) | undefined;
-	let snapcompact = false;
 
 	function render(): void {
 		if (!mainContext) return;
@@ -53,7 +51,7 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 		if (state?.turnEnabled) {
 			if (state.pendingRefresh && !state.compacting) fields.push("Context compacted · waiting for next response");
 			else if (state.turns !== undefined) fields.push(`Turns ${state.turns}/100`);
-			if (state.compacting) fields.push(`Compacting with ${state.compacting === "snapcompact" ? "Snapcompact" : "Soft"}`);
+			if (state.compacting) fields.push("Compacting with Soft");
 		}
 		if (state?.buffering && !state.compacting) {
 			const { elapsedMs, bytes } = state.buffering;
@@ -135,13 +133,12 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 		return current;
 	}
 
-	async function configure(ctx: ExtensionContext, change?: "switch"): Promise<void> {
-		snapcompact = (await getPluginSettings("cn-llm-helper", ctx.cwd)).snapcompact === true;
+	function configure(ctx: ExtensionContext, change?: "switch"): void {
 		update(activate(ctx, change));
 	}
 
 	function notice(state: TurnSession, message: string, warning = false, error?: unknown): void {
-		const details = { sessionId: state.route.sessionId, agentId: state.route.agentId, method: state.compacting,
+		const details = { sessionId: state.route.sessionId, agentId: state.route.agentId, method: state.compacting ? "soft" : undefined,
 			...(error === undefined ? {} : { status: AIError.status(error), errorId: AIError.classify(error) || undefined,
 				reason: sanitizedReason(error instanceof Error ? error.message : "Compaction failed") }) };
 		if (warning) {
@@ -157,43 +154,34 @@ export default function cnLlmHelper(pi: ExtensionAPI): void {
 	async function compact(state: TurnSession, trigger: "threshold" | "emergency", continueTools: boolean): Promise<void> {
 		const signal = state.lifetime.signal;
 		if (state.compacting || signal.aborted || state.runSignal?.aborted) return;
-		let method = state.history.beginCompaction(trigger);
-		if (!method) {
+		if (!state.history.beginCompaction(trigger)) {
 			if (trigger === "emergency") notice(state, "Turn-limit recovery exhausted; returning control to native policy", true);
 			return;
 		}
-		if (!snapcompact) method = "soft";
-		state.compacting = method;
+		state.compacting = true;
 		if (trigger === "emergency") notice(state, "Emergency turn-limit recovery started");
 		try {
-			while (method) {
-				update(state);
-				notice(state, `Compaction started with ${method === "snapcompact" ? "Snapcompact" : "Soft"}`);
-				try {
-					await state.ctx.compact({ mode: method, suppressContinuation: true, signal });
-				} catch (error) {
-					if (error instanceof CompactionCancelledError || cancelled(state, signal)) return;
-					method = state.history.failed(method);
-					if (method) {
-						notice(state, "Snapcompact failed; trying Soft once", true, error);
-						state.compacting = method;
-						continue;
-					}
-					notice(state, "Soft compaction failed; automatic compaction waits for new assistant data", true, error);
-					return;
-				}
-				if (cancelled(state, signal)) return;
-				state.history.compacted();
-				notice(state, "Context compacted; waiting for next response");
-				if (continueTools && !state.ctx.hasPendingMessages() && !cancelled(state, signal)) {
-					pi.sendMessage({ customType: "cn-llm-helper:continue", content: "Continue the conversation after compaction.", display: false },
-						{ triggerTurn: true, deliverAs: "nextTurn" });
-				}
+			update(state);
+			notice(state, "Compaction started with Soft");
+			try {
+				await state.ctx.compact({ mode: "soft", suppressContinuation: true, signal });
+			} catch (error) {
+				if (error instanceof CompactionCancelledError || cancelled(state, signal)) return;
+				state.history.failed();
+				notice(state, "Soft compaction failed; automatic compaction waits for new assistant data", true, error);
 				return;
 			}
+			if (cancelled(state, signal)) return;
+			state.history.compacted();
+			notice(state, "Context compacted; waiting for next response");
+			if (continueTools && !state.ctx.hasPendingMessages() && !cancelled(state, signal)) {
+				pi.sendMessage({ customType: "cn-llm-helper:continue", content: "Continue the conversation after compaction.", display: false },
+					{ triggerTurn: true, deliverAs: "nextTurn" });
+			}
+			return;
 		} catch (error) {
 			if (!cancelled(state, signal)) {
-				state.history.failed("continuation");
+				state.history.failed();
 				notice(state, "Compaction recovery could not continue; native recovery remains in control", true, error);
 			}
 		} finally {

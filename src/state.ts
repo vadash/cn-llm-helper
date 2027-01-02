@@ -16,7 +16,7 @@ type ModelState = {
 type SessionState = ModelState & {
 	turns?: number;
 	pendingRefresh?: boolean;
-	compacting?: "snapcompact" | "soft" | false;
+	compacting?: boolean;
 };
 
 type RequestProgress = {

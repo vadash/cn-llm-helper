@@ -4,14 +4,7 @@
   "private": true,
   "type": "module",
   "omp": {
-    "extensions": ["./src/index.ts"],
-    "settings": {
-      "snapcompact": {
-        "type": "boolean",
-        "default": false,
-        "description": "Enable Snapcompact/Soft alternation for [Turn100] automatic and emergency compaction. Off uses Soft only."
-      }
-    }
+    "extensions": ["./src/index.ts"]
   },
   "scripts": {
     "check": "tsc --noEmit",

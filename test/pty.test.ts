@@ -44,48 +44,6 @@ function startTerminal(fixtureArgs: string[] = []) {
   };
 }
 
-test("native ConPTY persists the snapcompact plugin toggle and reopens it disabled", async () => {
-  const { pty, done, screen, waitFor, close } = startTerminal(["--settings"]);
-  const openPlugin = async () => {
-    pty.write("/settings\r");
-    await waitFor(text => text.includes("Appearance") && text.includes("Plugins"));
-    pty.write("\x1b[D");
-    await waitFor(text => text.includes("cn-llm-helper") && text.includes("[npm]"));
-    pty.write("\r");
-  };
-  const closeSettings = async () => {
-    pty.write("\x1b");
-    await waitFor(text => text.includes("cn-llm-helper") && text.includes("[npm]"));
-    pty.write("\x1b");
-    await waitFor(text => text.includes("Turns 24/100") && !/snapcompact\s+(true|false)/.test(text));
-  };
-  try {
-    await waitFor(text => text.includes("Turns 24/100") && !/snapcompact\s+(true|false)/.test(text));
-    await openPlugin();
-    await waitFor(text => /snapcompact\s+false/.test(text));
-    expect(screen()).toMatch(/snapcompact\s+false/);
-    pty.write("\x1b[B");
-    pty.write(" ");
-    await waitFor(text => /snapcompact\s+true/.test(text));
-    expect(screen()).toMatch(/snapcompact\s+true/);
-    pty.write(" ");
-    await waitFor(text => /snapcompact\s+false/.test(text));
-    expect(screen()).toMatch(/snapcompact\s+false/);
-    await closeSettings();
-    pty.write("/cn-read-settings\r");
-    await waitFor(text => text.includes("Native snapcompact: false"));
-    expect(screen()).toContain("Native snapcompact: false");
-    await openPlugin();
-    await waitFor(text => /snapcompact\s+false/.test(text));
-    expect(screen()).toMatch(/snapcompact\s+false/);
-    await closeSettings();
-    pty.write("/cn-done\r");
-    expect(await done).toMatchObject({ cancelled: false, timedOut: false, exitCode: 0 });
-  } finally {
-    await close();
-  }
-}, 35_000);
-
 test("native ConPTY renders combined focused protections, compaction and lazy refresh with native visibility", async () => {
   const { pty, done, screen, waitFor, close } = startTerminal();
   const returnToMain = async () => {

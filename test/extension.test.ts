@@ -1,5 +1,5 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AuthStorage, type AssistantMessage, type Model, type StreamOptions } from "@oh-my-pi/pi-ai";
@@ -16,7 +16,6 @@ import type {
 	ExtensionUIContext,
 	ProviderModelConfig,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/manager";
 import * as paths from "@oh-my-pi/pi-utils";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -96,9 +95,6 @@ beforeAll(async () => {
 	auth = await AuthStorage.create(join(root, "auth.db"));
 	registry = new ModelRegistry(auth, join(root, "models.yml"), { ignoreLocalModelConfig: true });
 });
-beforeEach(async () => {
-	await new PluginManager(root).setPluginSetting("cn-llm-helper", "snapcompact", true);
-});
 afterEach(async () => {
 	for (const controller of requests.splice(0)) controller.abort();
 	for (const runner of runners.splice(0)) await runner.emit({ type: "session_shutdown" });
@@ -140,7 +136,7 @@ interface SessionOptions {
 	compact?: (options: CompactOptions, manager: SessionManager, runner: ExtensionRunner) => Promise<void>;
 }
 
-async function recordCompaction(manager: SessionManager, runner: ExtensionRunner, method: "snapcompact" | "soft" | "remote", firstKeptEntryId = manager.getBranch()[0]!.id): Promise<void> {
+async function recordCompaction(manager: SessionManager, runner: ExtensionRunner, method: "soft" | "remote", firstKeptEntryId = manager.getBranch()[0]!.id): Promise<void> {
 	const id = manager.appendCompaction("local summary", undefined, firstKeptEntryId, 1000, { method });
 	const compactionEntry = manager.getEntry(id);
 	if (compactionEntry?.type !== "compaction") throw new Error("Expected recorded compaction");
@@ -198,7 +194,7 @@ async function session(model: Model, agent = mainAgent, interactive = agent.kind
 			if (!raw || typeof raw === "string") throw new Error("Expected compaction options");
 			compactions.push(raw);
 			if (options.compact) await options.compact(raw, manager, runner);
-			else await recordCompaction(manager, runner, raw.mode === "soft" ? "soft" : "snapcompact");
+			else await recordCompaction(manager, runner, raw.mode === "soft" ? "soft" : "remote");
 		},
 		getSystemPrompt: () => [], getSkills: () => [], setSkillHidden: async () => {},
 	};
@@ -544,7 +540,7 @@ describe("retained assistant turns through native lifecycle", () => {
 		const owner = await session(model!, mainAgent, true, { seed(manager) {
 			seedTurns(manager, 12);
 			const retained = manager.getBranch()[8]!.id;
-			manager.appendCompaction("summary", undefined, retained, 1000, { method: "snapcompact" });
+			manager.appendCompaction("summary", undefined, retained, 1000, { method: "soft" });
 			seedTurns(manager, 2);
 		} });
 		expect(owner.status).toBe("Turns 6/100 · Auto-compact at 65");
@@ -583,66 +579,64 @@ describe("retained assistant turns through native lifecycle", () => {
 		expect(owner.compactions).toEqual([]);
 		await complete(owner);
 		await owner.waitStatus(text => text === "Context compacted · waiting for next response");
-		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact"]);
+		expect(owner.compactions.map(options => options.mode)).toEqual(["soft"]);
 		expect(owner.continuations).toEqual([]);
 	});
 });
 
 describe("provider identity after recorded compaction", () => {
 	for (const name of ["Sol [Turn100]", "Sol [Turn100] [Codex]", "Sol [Turn100] [Codex] [Retry]"]) {
-		for (const method of ["snapcompact", "soft"] as const) {
-			it(`${name} rotates after ${method} while preserving local ownership and resume identity`, async () => {
-				const [model] = models([{ name }]);
-				const owner = await session(model!, mainAgent, true, { seed: manager => seedTurns(manager, 12) });
-				const persisted = owner.manager.getSessionId();
-				const native = "11111111-1111-4111-8111-111111111111";
-				const cache = "22222222-2222-4222-8222-222222222222";
-				const installation = "33333333-3333-4333-8333-333333333333";
-				const turn = "44444444-4444-4444-8444-444444444444";
-				const wire: Array<{ headers: Headers; body: Record<string, unknown> }> = [];
-				const options: StreamOptions = { sessionId: native, promptCacheKey: cache,
-					headers: { "Session-Id": native, "THREAD-ID": native, "X-Client-Request-Id": native,
-						"X-Codex-Window-Id": `${native}:7`, "X-Keep": "unchanged",
-						"X-Codex-Turn-Metadata": JSON.stringify({ session_id: native, thread_id: native,
-							window_id: `${native}:7`, installation_id: installation, turn_id: turn, extra: "keep" }) },
-					fetch: (async (_input, init) => {
-						wire.push({ headers: new Headers(init?.headers), body: JSON.parse(String(init?.body)) });
-						return success();
-					}) as NonNullable<StreamOptions["fetch"]>,
-				};
-				const send = async (overrides: StreamOptions = {}) => {
-					expect((await request(owner, model!, { ...options, ...overrides }).result()).stopReason).toBe("stop");
-					return wire.at(-1)!;
-				};
-				expect((await send()).headers.get("session-id")).toBe(native);
-				await recordCompaction(owner.manager, owner.runner, "remote");
-				expect((await send()).headers.get("session-id")).toBe(native);
-				await recordCompaction(owner.manager, owner.runner, method);
-				const first = await send();
-				const rotated = first.headers.get("session-id");
-				expect(rotated).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
-				expect(rotated).not.toBe(native);
-				expect(rotated).not.toBe(persisted);
-				for (const header of ["thread-id", "x-client-request-id"]) expect(first.headers.get(header)).toBe(rotated);
-				expect(first.headers.get("x-codex-window-id")).toBe(`${rotated}:0`);
-				expect(first.headers.get("x-keep")).toBe("unchanged");
-				expect(JSON.parse(first.headers.get("x-codex-turn-metadata")!)).toMatchObject({
-					session_id: rotated, thread_id: rotated, window_id: `${rotated}:0`,
-					installation_id: installation, turn_id: turn, extra: "keep",
-				});
-				expect(first.body.prompt_cache_key).toBe(rotated);
-				expect((await send()).headers.get("session-id")).toBe(rotated);
-				await owner.runner.emit({ type: "session_start" });
-				expect((await send()).headers.get("session-id")).toBe(rotated);
-				const fresh = await send({ sessionId: cache });
-				expect(fresh.headers.get("session-id")).not.toBe(rotated);
-				await recordCompaction(owner.manager, owner.runner, method === "soft" ? "snapcompact" : "soft");
-				expect((await send()).headers.get("session-id")).not.toBe(rotated);
-				expect(owner.manager.getSessionId()).toBe(persisted);
-				expect(wire.every(request => !(PAYLOAD_ROUTE in request.body))).toBe(true);
-				expect(options.headers!["Session-Id"]).toBe(native);
+		it(`${name} rotates after Soft compaction while preserving local ownership and resume identity`, async () => {
+			const [model] = models([{ name }]);
+			const owner = await session(model!, mainAgent, true, { seed: manager => seedTurns(manager, 12) });
+			const persisted = owner.manager.getSessionId();
+			const native = "11111111-1111-4111-8111-111111111111";
+			const cache = "22222222-2222-4222-8222-222222222222";
+			const installation = "33333333-3333-4333-8333-333333333333";
+			const turn = "44444444-4444-4444-8444-444444444444";
+			const wire: Array<{ headers: Headers; body: Record<string, unknown> }> = [];
+			const options: StreamOptions = { sessionId: native, promptCacheKey: cache,
+				headers: { "Session-Id": native, "THREAD-ID": native, "X-Client-Request-Id": native,
+					"X-Codex-Window-Id": `${native}:7`, "X-Keep": "unchanged",
+					"X-Codex-Turn-Metadata": JSON.stringify({ session_id: native, thread_id: native,
+						window_id: `${native}:7`, installation_id: installation, turn_id: turn, extra: "keep" }) },
+				fetch: (async (_input, init) => {
+					wire.push({ headers: new Headers(init?.headers), body: JSON.parse(String(init?.body)) });
+					return success();
+				}) as NonNullable<StreamOptions["fetch"]>,
+			};
+			const send = async (overrides: StreamOptions = {}) => {
+				expect((await request(owner, model!, { ...options, ...overrides }).result()).stopReason).toBe("stop");
+				return wire.at(-1)!;
+			};
+			expect((await send()).headers.get("session-id")).toBe(native);
+			await recordCompaction(owner.manager, owner.runner, "remote");
+			expect((await send()).headers.get("session-id")).toBe(native);
+			await recordCompaction(owner.manager, owner.runner, "soft");
+			const first = await send();
+			const rotated = first.headers.get("session-id");
+			expect(rotated).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+			expect(rotated).not.toBe(native);
+			expect(rotated).not.toBe(persisted);
+			for (const header of ["thread-id", "x-client-request-id"]) expect(first.headers.get(header)).toBe(rotated);
+			expect(first.headers.get("x-codex-window-id")).toBe(`${rotated}:0`);
+			expect(first.headers.get("x-keep")).toBe("unchanged");
+			expect(JSON.parse(first.headers.get("x-codex-turn-metadata")!)).toMatchObject({
+				session_id: rotated, thread_id: rotated, window_id: `${rotated}:0`,
+				installation_id: installation, turn_id: turn, extra: "keep",
 			});
-		}
+			expect(first.body.prompt_cache_key).toBe(rotated);
+			expect((await send()).headers.get("session-id")).toBe(rotated);
+			await owner.runner.emit({ type: "session_start" });
+			expect((await send()).headers.get("session-id")).toBe(rotated);
+			const fresh = await send({ sessionId: cache });
+			expect(fresh.headers.get("session-id")).not.toBe(rotated);
+			await recordCompaction(owner.manager, owner.runner, "soft");
+			expect((await send()).headers.get("session-id")).not.toBe(rotated);
+			expect(owner.manager.getSessionId()).toBe(persisted);
+			expect(wire.every(request => !(PAYLOAD_ROUTE in request.body))).toBe(true);
+			expect(options.headers!["Session-Id"]).toBe(native);
+		});
 	}
 	for (const cancelled of [false, true]) {
 		it(`does not rotate after ${cancelled ? "cancelled" : "failed"} compaction`, async () => {
@@ -695,7 +689,7 @@ describe("foreground compaction and lazy retained refresh", () => {
 			seed: manager => seedTurns(manager, 64),
 			async compact(_options, manager, runner) {
 				await gate.promise;
-				await recordCompaction(manager, runner, "snapcompact", manager.getBranch()[42]!.id);
+				await recordCompaction(manager, runner, "soft", manager.getBranch()[42]!.id);
 			},
 		});
 		const batch = assistant("toolUse", 10);
@@ -704,9 +698,9 @@ describe("foreground compaction and lazy retained refresh", () => {
 		expect(owner.status).toBe("Turns 64/100 · Auto-compact at 65 · Retries enabled (10 min)");
 		expect(owner.compactions).toEqual([]);
 		await owner.runner.emit({ type: "turn_end", turnIndex: 0, message: batch, toolResults: [] });
-		expect(owner.status).toBe("Turns 65/100 · Compacting with Snapcompact");
+		expect(owner.status).toBe("Turns 65/100 · Compacting with Soft");
 		await owner.runner.emit({ type: "turn_end", turnIndex: 0, message: batch, toolResults: [] });
-		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact"]);
+		expect(owner.compactions.map(options => options.mode)).toEqual(["soft"]);
 		gate.resolve();
 		await owner.waitStatus(text => text?.startsWith("Context compacted") === true);
 		expect(owner.status).toBe("Context compacted · waiting for next response · Retries enabled (10 min)");
@@ -727,7 +721,7 @@ describe("foreground compaction and lazy retained refresh", () => {
 		expect(owner.compactions).toHaveLength(1);
 		await complete(owner, assistant("toolUse", 1));
 		await owner.waitStatus(text => text === "Context compacted · waiting for next response");
-		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact", "soft"]);
+		expect(owner.compactions.map(options => options.mode)).toEqual(["soft", "soft"]);
 	});
 	it("marks manual/native compaction pending and recounts after automatic output; resume recounts normally", async () => {
 		const [model] = models([{ name: "Sol [Turn100] [Retry]" }]);
@@ -746,10 +740,9 @@ describe("foreground compaction and lazy retained refresh", () => {
 	});
 });
 
-describe("native plugin compaction settings", () => {
+describe("threshold and emergency compaction", () => {
 	for (const trigger of ["threshold", "emergency"] as const) {
-		it(`defaults to Soft-only ${trigger} compaction without a saved setting`, async () => {
-			await new PluginManager(root).deletePluginSetting("cn-llm-helper", "snapcompact");
+		it(`uses Soft for repeated ${trigger} compaction`, async () => {
 			const [model] = models([{ name: "Sol [Turn100]" }]);
 			const owner = await session(model!, mainAgent, true, {
 				seed: manager => seedTurns(manager, trigger === "threshold" ? 64 : 12),
@@ -764,30 +757,7 @@ describe("native plugin compaction settings", () => {
 			}
 			expect(owner.compactions.map(options => options.mode)).toEqual(["soft", "soft"]);
 		});
-		it(`uses only Soft for ${trigger} recovery until Snapcompact is re-enabled`, async () => {
-			const config = new PluginManager(root);
-			await config.setPluginSetting("cn-llm-helper", "snapcompact", false);
-			const [model] = models([{ name: "Sol [Turn100]" }]);
-			const owner = await session(model!, mainAgent, true, {
-				seed: manager => seedTurns(manager, trigger === "threshold" ? 64 : 12),
-			});
-			const compact = async () => {
-				if (trigger === "threshold") await complete(owner);
-				else await owner.runner.emit({ type: "turn_end", turnIndex: 0, message: limitFailure(), toolResults: [] });
-				await owner.waitStatus(text => text === "Context compacted · waiting for next response");
-			};
-			await compact();
-			if (trigger === "emergency") await complete(owner);
-			await compact();
-			expect(owner.compactions.map(options => options.mode)).toEqual(["soft", "soft"]);
-			await config.setPluginSetting("cn-llm-helper", "snapcompact", true);
-			await owner.start();
-			if (trigger === "emergency") await complete(owner);
-			await compact();
-			expect(owner.compactions.map(options => options.mode)).toEqual(["soft", "soft", "snapcompact"]);
-		});
-		it(`does not retry failed Soft-only ${trigger} compaction on unchanged history`, async () => {
-			await new PluginManager(root).setPluginSetting("cn-llm-helper", "snapcompact", false);
+		it(`does not retry failed ${trigger} compaction on unchanged history`, async () => {
 			const [model] = models([{ name: "Sol [Turn100]" }]);
 			const owner = await session(model!, mainAgent, true, {
 				seed: manager => seedTurns(manager, trigger === "threshold" ? 64 : 12),
@@ -803,57 +773,9 @@ describe("native plugin compaction settings", () => {
 			expect(owner.diagnostics.join("\n")).toContain("Soft compaction failed");
 		});
 	}
-	for (const enabled of [true, false]) {
-		it(`honors a project snapcompact=${enabled} override over the global setting`, async () => {
-			await new PluginManager(root).setPluginSetting("cn-llm-helper", "snapcompact", !enabled);
-			mkdirSync(join(root, ".omp"));
-			writeFileSync(join(root, ".omp", "plugin-overrides.json"), JSON.stringify({
-				settings: { "cn-llm-helper": { snapcompact: enabled } },
-			}));
-			const [model] = models([{ name: "Sol [Turn100]" }]);
-			const owner = await session(model!, mainAgent, true, { seed: manager => seedTurns(manager, 64) });
-			await complete(owner);
-			await owner.waitStatus(text => text === "Context compacted · waiting for next response");
-			expect(owner.compactions.map(options => options.mode)).toEqual([enabled ? "snapcompact" : "soft"]);
-		});
-	}
 });
 
-describe("recorded compaction methods and failure isolation", () => {
-	it("restores Soft after a recorded Snapcompact even when another method was recorded later", async () => {
-		const [model] = models([{ name: "Sol [Turn100]" }]);
-		const owner = await session(model!, mainAgent, true, { seed(manager) {
-			seedTurns(manager, 64);
-			const first = manager.getBranch()[0]!.id;
-			manager.appendCompaction("manual snap", undefined, first, 1000, { method: "snapcompact" });
-			manager.appendCompaction("native remote", undefined, first, 1000, { method: "remote" });
-		} });
-		await complete(owner);
-		await owner.waitStatus(text => text === "Context compacted · waiting for next response");
-		expect(owner.compactions.map(options => options.mode)).toEqual(["soft"]);
-		await recordCompaction(owner.manager, owner.runner, "soft");
-		await complete(owner);
-		await owner.waitStatus(text => text === "Context compacted · waiting for next response");
-		expect(owner.compactions.map(options => options.mode)).toEqual(["soft", "snapcompact"]);
-	});
-	it("tries Soft once after Snapcompact failure and advances only from the successful record", async () => {
-		const [model] = models([{ name: "Sol [Turn100]" }]);
-		const owner = await session(model!, mainAgent, true, {
-			seed: manager => seedTurns(manager, 64),
-			async compact(options, manager, runner) {
-				if (options.mode === "snapcompact") throw new Error("private payload https://secret.invalid?key=secret");
-				await recordCompaction(manager, runner, "soft");
-			},
-		});
-		await complete(owner);
-		await owner.waitStatus(text => text === "Context compacted · waiting for next response");
-		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact", "soft"]);
-		expect(owner.diagnostics.join("\n")).toContain("Snapcompact failed; trying Soft once");
-		expect(owner.diagnostics.join("\n")).not.toContain("secret");
-		await complete(owner);
-		await owner.waitStatus(text => text === "Context compacted · waiting for next response");
-		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact", "soft", "snapcompact", "soft"]);
-	});
+describe("compaction failure isolation", () => {
 	it("reports sanitized compaction failure status and category without private diagnostics", async () => {
 		const [model] = models([{ name: "Sol [Turn100]" }]);
 		const owner = await session(model!, mainAgent, true, {
@@ -868,7 +790,7 @@ describe("recorded compaction methods and failure isolation", () => {
 		expect(JSON.stringify(owner.diagnosticFields)).not.toContain("secret");
 		expect(owner.continuations).toEqual([]);
 	});
-	it("does not churn unchanged history after Soft fails, and failed attempts do not advance the method", async () => {
+	it("does not churn unchanged history after Soft fails", async () => {
 		const [model] = models([{ name: "Sol [Turn100]" }]);
 		const owner = await session(model!, mainAgent, true, {
 			seed: manager => seedTurns(manager, 64), compact: async () => { throw new Error("local summary failure"); },
@@ -876,28 +798,28 @@ describe("recorded compaction methods and failure isolation", () => {
 		const batch = assistant("toolUse", 1);
 		await complete(owner, batch);
 		await owner.waitStatus(text => text === "Turns 65/100 · Auto-compact at 65");
-		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact", "soft"]);
+		expect(owner.compactions.map(options => options.mode)).toEqual(["soft"]);
 		expect(owner.diagnostics.join("\n")).toContain("Soft compaction failed");
 		for (let index = 0; index < 3; index++) {
 			await owner.runner.emit({ type: "turn_end", turnIndex: index, message: batch, toolResults: [] });
 		}
-		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact", "soft"]);
+		expect(owner.compactions.map(options => options.mode)).toEqual(["soft"]);
 		await complete(owner);
 		await owner.waitStatus(text => text === "Turns 66/100 · Auto-compact at 65");
-		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact", "soft", "snapcompact", "soft"]);
+		expect(owner.compactions.map(options => options.mode)).toEqual(["soft", "soft"]);
 		await recordCompaction(owner.manager, owner.runner, "soft", owner.manager.getBranch()[60]!.id);
 		expect(owner.status).toBe("Context compacted · waiting for next response");
 		await complete(owner);
 		expect(owner.status).toBe("Turns 7/100 · Auto-compact at 65");
 	});
-	it("does not fall back or continue a natively cancelled compaction", async () => {
+	it("does not continue a natively cancelled compaction", async () => {
 		const [model] = models([{ name: "Sol [Turn100]" }]);
 		const owner = await session(model!, mainAgent, true, {
 			seed: manager => seedTurns(manager, 64), compact: async () => { throw new CompactionCancelledError(); },
 		});
 		await complete(owner, assistant("toolUse", 1));
 		await owner.waitStatus(text => text === "Turns 65/100 · Auto-compact at 65");
-		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact"]);
+		expect(owner.compactions.map(options => options.mode)).toEqual(["soft"]);
 		expect(owner.continuations).toEqual([]);
 	});
 });
@@ -911,7 +833,7 @@ describe("session-local one-shot emergency recovery", () => {
 		expect(owner.compactions).toEqual([]);
 		await owner.runner.emit({ type: "turn_end", turnIndex: 0, message: failure, toolResults: [] });
 		await owner.waitStatus(text => text?.startsWith("Context compacted") === true);
-		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact"]);
+		expect(owner.compactions.map(options => options.mode)).toEqual(["soft"]);
 		expect(owner.continuations).toHaveLength(1);
 		await owner.start();
 		await owner.runner.emitBeforeProviderRequest({}, model);
@@ -923,19 +845,19 @@ describe("session-local one-shot emergency recovery", () => {
 		expect(owner.status).toBe("Turns 13/100 · Auto-compact at 65 · Retries enabled (10 min)");
 		await owner.runner.emit({ type: "turn_end", turnIndex: 0, message: limitFailure(), toolResults: [] });
 		await owner.waitStatus(text => text?.startsWith("Context compacted") === true);
-		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact", "soft"]);
+		expect(owner.compactions.map(options => options.mode)).toEqual(["soft", "soft"]);
 		expect(owner.continuations).toHaveLength(2);
 	});
-	it("tries emergency Snapcompact then Soft once, but failure never reopens the episode", async () => {
+	it("tries emergency Soft once, but failure never reopens the episode", async () => {
 		const [model] = models([{ name: "Astra [Turn100]" }]);
 		const owner = await session(model!, mainAgent, true, {
 			seed: manager => seedTurns(manager, 12), compact: async () => { throw new Error("private summary failure"); },
 		});
 		await owner.runner.emit({ type: "turn_end", turnIndex: 0, message: limitFailure(), toolResults: [] });
 		await owner.waitStatus(text => text === "Turns 12/100 · Auto-compact at 65");
-		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact", "soft"]);
+		expect(owner.compactions.map(options => options.mode)).toEqual(["soft"]);
 		await owner.runner.emit({ type: "turn_end", turnIndex: 0, message: limitFailure(), toolResults: [] });
-		expect(owner.compactions.map(options => options.mode)).toEqual(["snapcompact", "soft"]);
+		expect(owner.compactions.map(options => options.mode)).toEqual(["soft"]);
 		expect(owner.continuations).toEqual([]);
 		expect(owner.diagnostics.join("\n")).toContain("Soft compaction failed");
 	});
@@ -1048,18 +970,18 @@ describe("combined focused turn and retry activity", () => {
 		const main = await session(model!, mainAgent, true, { seed: manager => seedTurns(manager, 24) });
 		const child = await session(model!, childAgent("child-a"), false, {
 			seed: manager => seedTurns(manager, 64),
-			async compact(_options, manager, runner) { await gate.promise; await recordCompaction(manager, runner, "snapcompact", manager.getBranch()[60]!.id); },
+			async compact(_options, manager, runner) { await gate.promise; await recordCompaction(manager, runner, "soft", manager.getBranch()[60]!.id); },
 		});
 		const sibling = await session(model!, childAgent("child-b"), false, { seed: manager => seedTurns(manager, 11) });
 		await main.focus(child, "child-a");
 		await complete(child, assistant("toolUse", 10));
-		expect(main.status).toBe("Turns 65/100 · Compacting with Snapcompact");
+		expect(main.status).toBe("Turns 65/100 · Compacting with Soft");
 		await main.focus(main);
 		expect(main.status).toBe("Turns 24/100 · Auto-compact at 65 · Retries enabled (10 min)");
 		await main.focus(sibling, "child-b");
 		expect(main.status).toBe("Turns 11/100 · Auto-compact at 65 · Retries enabled (5 min)");
 		await main.focus(child, "child-a");
-		expect(main.status).toBe("Turns 65/100 · Compacting with Snapcompact");
+		expect(main.status).toBe("Turns 65/100 · Compacting with Soft");
 		gate.resolve();
 		await main.waitStatus(text => text?.startsWith("Context compacted") === true);
 		expect(main.status).toBe("Context compacted · waiting for next response · Retries enabled (5 min)");

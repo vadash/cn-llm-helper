@@ -37,7 +37,6 @@ export async function hostFixture(config: {
 	primary: { steps?: UpstreamStep[]; repeat?: UpstreamStep };
 	fallback?: { tagged?: boolean; tags?: string; steps?: UpstreamStep[]; repeat?: UpstreamStep };
 	tags?: string;
-	snapcompact?: boolean;
 	retainedTurns?: number;
 	vision?: boolean;
 	tools?: AgentTool[];
@@ -74,9 +73,6 @@ export async function hostFixture(config: {
 		? { kind: "sub", id: `Child-${serial}`, name: "task", depth: 2, parentId: "Parent" }
 		: { kind: "main", id: `Main-${serial}`, name: "main", depth: 0 };
 	const runtime = new ExtensionRuntime();
-	await Bun.write(join(host.tempDir.path(), ".omp", "plugin-overrides.json"), JSON.stringify({
-		settings: { "cn-llm-helper": { snapcompact: config.snapcompact ?? false } },
-	}));
 	const extension = await loadExtensionFromFactory(cnLlmHelper, host.tempDir.path(), new EventBus(), runtime, provider);
 	const runner = new ExtensionRunner([extension], runtime, host.tempDir.path(), manager, host.registry, undefined, undefined, undefined, undefined, identity);
 	const sources = new Map<string, Upstream>([[primary.id, new Upstream(clock, config.primary.steps ?? [], config.primary.repeat)]]);
