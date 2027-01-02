@@ -40,7 +40,7 @@ describe.skipIf(process.platform !== "win32")("Windows Codex probe cleanup diagn
     ["nonzero exit", { code: 1, killed: false }, "taskkill failed"],
     ["cleanup timeout", { code: null, killed: true }, "timeout"],
   ] as const)("reports %s without delaying fallback or exposing subprocess output", async (_kind, failure, reason) => {
-    const child = Bun.spawn([process.execPath, "--preload", "./test/host-resolver.ts", "--eval", script], {
+    const child = Bun.spawn([process.execPath, "--eval", script], {
       cwd: process.cwd(), env: { ...process.env, CLEANUP_FAILURE: JSON.stringify(failure) },
       stdout: "pipe", stderr: "pipe",
     });

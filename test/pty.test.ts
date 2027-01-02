@@ -13,7 +13,7 @@ function startTerminal(fixtureArgs: string[] = []) {
   let raw = "";
   const done = pty.startArgv({
     application: process.execPath,
-    args: ["--preload", path.join(import.meta.dir, "host-resolver.ts"), path.join(import.meta.dir, "pty-fixture.ts"), ...fixtureArgs],
+    args: [path.join(import.meta.dir, "pty-fixture.ts"), ...fixtureArgs],
     cwd: path.resolve(import.meta.dir, ".."),
     env: { ...process.env, TERM: "xterm-256color", PI_TEST_RUNTIME: "", NO_COLOR: "1" },
     cols: 160, rows: 40, timeoutMs: 30_000,

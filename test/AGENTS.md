@@ -1,6 +1,6 @@
 # Choosing checks
 
-Run from the repo root. [bunfig.toml](../bunfig.toml) preloads [host-resolver.ts](host-resolver.ts) even for focused tests. It needs the read-only `../oh-my-pi` source checkout, or `OMP_TEST_HOST` set to its root. Installed dependencies supply generated assets and native binaries. Don’t install into or patch the host.
+Run from the repo root. Tests run against the locked `@oh-my-pi/*` devDependencies; install with `bun install --frozen-lockfile`. Update those packages with `bun update @oh-my-pi/pi-ai @oh-my-pi/pi-coding-agent` when adopting a new OMP release.
 
 Run one file with `bun test ./test/retry.test.ts`, substituting the relevant file below. Use the [package scripts](../package.json) when a change spans a group.
 
