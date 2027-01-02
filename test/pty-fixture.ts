@@ -120,7 +120,7 @@ async function makeSession(id: string, child: boolean, taggedModel = true, withP
         if (event.type === "manual_compaction_end" && event.result) { unsubscribe(); completed.resolve(); }
       });
       compactDone = completed.promise;
-      seedHistory(target.sessionManager, target.model!, 70);
+      seedHistory(target.sessionManager, target.model!, 40);
       void target.prompt("Finish the next retained response").catch(error => { target.extensionRunner!.getUIContext().notify(String(error), "error"); });
       await mode.focusAgentSession("ChildA");
     } });
@@ -134,7 +134,7 @@ async function makeSession(id: string, child: boolean, taggedModel = true, withP
       const target = sessionsById.get("ChildA")!;
       summaryFailure = true;
       const count = target.sessionManager.buildSessionContext().messages.filter(message => message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted").length;
-      seedHistory(target.sessionManager, target.model!, 94 - count);
+      seedHistory(target.sessionManager, target.model!, 64 - count);
       const failed = Promise.withResolvers<void>();
       const unsubscribe = target.subscribe(event => {
         if (event.type === "manual_compaction_end" && event.errorMessage?.includes("Local summary rejected")) { unsubscribe(); failed.resolve(); }

@@ -30,7 +30,7 @@ export interface NativeWorker {
 export async function openNativeWorker(registry: ModelRegistry, bus: EventBus, cwd: string, agentId: string, depth: number, selected: Model): Promise<NativeWorker> {
 	const model = { ...selected, compactionModel: `${selected.provider}/summary`, preferWebsockets: false } as Model;
 	const manager = SessionManager.inMemory(cwd);
-	seedHistory(manager, model, model.id === "turn-tools" ? 94 : 12);
+	seedHistory(manager, model, model.id === "turn-tools" ? 64 : 12);
 	const runtime = new ExtensionRuntime();
 	const extension = await loadExtensionFromFactory(cnLlmHelper, cwd, bus, runtime, `native-${agentId}`);
 	const runner = new ExtensionRunner([extension], runtime, cwd, manager, registry, undefined, undefined, undefined, undefined,

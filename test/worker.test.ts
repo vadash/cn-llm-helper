@@ -201,7 +201,7 @@ describe("native worker mirror and plugin lifecycle", () => {
 		expect(snapshot.continuations).toBe(0);
 		expect(payloads.map(request => request.body.model)).toEqual(["turn-tools"]);
 		await main.focus(childId, "tool-stop");
-		await main.waitStatus(text => text?.includes("Turns 95/100 · Auto-compact at 95") === true);
+		await main.waitStatus(text => text?.includes("Turns 65/100 · Auto-compact at 65") === true);
 		await bridge!.probe.runNative("sibling-live");
 		expect((await bridge!.probe.nativeSnapshot("sibling-live")).answers).toEqual(["Surviving sibling"]);
 	}, 15_000);
@@ -226,14 +226,14 @@ describe("native worker mirror and plugin lifecycle", () => {
 		await run;
 		await bridge!.probe.runNative("survive-turn");
 		await main.focus(nestedId, "survive-turn");
-		await main.waitStatus(text => text === "Turns 13/100 · Auto-compact at 95");
+		await main.waitStatus(text => text === "Turns 13/100 · Auto-compact at 65");
 		const cancelled = await bridge!.probe.nativeSnapshot("cancel-turn");
 		expect(cancelled.compactions).toEqual([]);
 		expect(cancelled.continuations).toBe(0);
 		expect(cancelled.answers).toEqual([]);
 		expect(payloads.filter(item => item.body.model === "turn-child")).toHaveLength(1);
 		await main.focus(main.manager.getSessionId());
-		expect(main.status).toBe("Turns 0/100 · Auto-compact at 95 · Retries enabled (10 min)");
+		expect(main.status).toBe("Turns 0/100 · Auto-compact at 65 · Retries enabled (10 min)");
 	}, 15_000);
 	it("recovers real worker and nested sessions once through native Soft fallback with isolated combined status", async () => {
 		const summaries = Promise.withResolvers<void>();
@@ -267,15 +267,15 @@ describe("native worker mirror and plugin lifecycle", () => {
 		await main.waitStatus(text => text?.includes("Compacting with Soft") === true);
 		expect(main.status).not.toContain("Retries");
 		await main.focus(main.manager.getSessionId());
-		expect(main.status).toBe("Turns 0/100 · Auto-compact at 95 · Retries enabled (10 min)");
+		expect(main.status).toBe("Turns 0/100 · Auto-compact at 65 · Retries enabled (10 min)");
 		release.resolve();
 		await Promise.all([childRun, nestedRun]);
 		await main.focus(childId, "worker-turn");
-		await main.waitStatus(text => text?.includes("Auto-compact at 95") === true && !text.includes("Turns 12/100"));
+		await main.waitStatus(text => text?.includes("Auto-compact at 65") === true && !text.includes("Turns 12/100"));
 		expect(main.status).toContain("Retries enabled (5 min)");
 		for (const id of ["worker-turn", "nested-turn"]) {
 			await main.focus(id === "worker-turn" ? childId : nestedId, id);
-			await main.waitStatus(text => text?.includes("Auto-compact at 95") === true && !text.includes("Turns 12/100"));
+			await main.waitStatus(text => text?.includes("Auto-compact at 65") === true && !text.includes("Turns 12/100"));
 			const snapshot = await bridge!.probe.nativeSnapshot(id);
 			expect(snapshot.compactions).toEqual(["soft"]);
 			expect(snapshot.failures).toHaveLength(1);

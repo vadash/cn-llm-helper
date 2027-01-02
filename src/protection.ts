@@ -4,7 +4,7 @@ import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspe
 export const FIRST_OUTPUT_MS = 180_000;
 export const WINDOWS = { main: 600_000, sub: 300_000 } as const;
 export const DELAYS = [10_000, 20_000, 30_000, 60_000, 120_000] as const;
-export const TURN_THRESHOLD = 95;
+export const TURN_THRESHOLD = 65;
 export const EMERGENCY_LIMIT = 1;
 
 export function sanitizedReason(message?: string): string | undefined {

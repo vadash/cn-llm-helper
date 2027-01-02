@@ -30,7 +30,7 @@ In [retry.ts](retry.ts), call the native adapter directly; the top-level dispatc
 
 [RetainedHistory](turns.ts) counts successful assistant responses retained on the active branch, not prompts, attempts or tool calls. Text and parallel tools each count as one response. Respect resets and `firstKeptEntryId`, which can precede the compaction record. Rebuild on resume without sending requests or restoring timers. Model changes affect tags, not history.
 
-In [index.ts](index.ts), trigger one foreground compaction at 95+ after the tool batch. Never await it inside a callback that blocks the loop: native abort can wait for that same loop. A request can race `turn_end`.
+In [index.ts](index.ts), trigger one foreground compaction at 65+ after the tool batch. Never await it inside a callback that blocks the loop: native abort can wait for that same loop. A request can race `turn_end`.
 
 - Read native plugin settings on session start/switch and before each agent run. With `snapcompact` disabled (default), use only Soft for threshold and emergency compaction. With it enabled, start with Snapcompact, then alternate with Soft based on the latest recorded method on this branch, including manual compactions. Ignore unrelated methods and failed attempts. If Snapcompact fails, try Soft once. Warn on Soft failure and block automatic repeats on unchanged history. Keep manual and native token compaction available.
 - After any recorded compaction, show pending refresh. Neither method guarantees headroom. Don’t recount, infer zero or retrigger from stale data. The next successful response, even in a tool loop, counts itself in the refreshed history. Use that count for both display and the normal threshold.

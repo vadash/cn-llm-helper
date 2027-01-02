@@ -53,7 +53,7 @@ describe("real AgentSession recovery with the bounded native Responses plugin", 
 		expect(f.terminals.map(m => m.stopReason)).toEqual(["toolUse", "stop"]);
 	});
 
-	test("94 plus one parallel-tool response compacts only after both effects finish and never replays them", async () => {
+	test("64 plus one parallel-tool response compacts only after both effects finish and never replays them", async () => {
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		const effects: string[] = [];
@@ -70,7 +70,7 @@ describe("real AgentSession recovery with the bounded native Responses plugin", 
 				return { content: [{ type: "text", text: "Recorded" }], details: {} };
 			},
 		};
-		const f = await hostFixture({ tags: "[Turn100] [Retry]", retainedTurns: 94, vision: true,
+		const f = await hostFixture({ tags: "[Turn100] [Retry]", retainedTurns: 64, vision: true,
 			tools: [tool], summary: { repeat: success("Retained tool context") },
 			primary: { steps: [() => {
 				const events: unknown[] = [{ type: "response.created", response: { id: "parallel" } }];
@@ -102,7 +102,7 @@ describe("real AgentSession recovery with the bounded native Responses plugin", 
 		await run;
 		await f.session.waitForIdle();
 		expect(effects.sort()).toEqual(["0", "1"]);
-		expect(atCompaction).toMatchObject({ active: 0, count: 95, effects: expect.arrayContaining(effects) });
+		expect(atCompaction).toMatchObject({ active: 0, count: 65, effects: expect.arrayContaining(effects) });
 		expect(f.events.filter(event => event.type === "manual_compaction_end" && event.errorMessage)).toEqual([]);
 		expect(f.manager.getBranch().filter(entry => entry.type === "compaction").map(entry => entry.method)).toEqual(["soft"]);
 		expect(f.clock.pending).toBe(0);

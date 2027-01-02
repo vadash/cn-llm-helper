@@ -90,7 +90,7 @@ test("native ConPTY renders combined focused protections, compaction and lazy re
   const { pty, done, screen, waitFor, close } = startTerminal();
   const returnToMain = async () => {
     pty.write("\x1b");
-    await waitFor(text => text.includes("Turns 24/100 · Auto-compact at 95 · Retries enabled (10 min)"));
+    await waitFor(text => text.includes("Turns 24/100 · Auto-compact at 65 · Retries enabled (10 min)"));
   };
   const snapshots: string[] = [];
   const capture = (label: string) => {
@@ -98,10 +98,10 @@ test("native ConPTY renders combined focused protections, compaction and lazy re
     snapshots.push(`${label}: ${status?.trim() ?? "(protection status hidden)"}`);
   };
   try {
-    await waitFor(text => text.includes("Turns 24/100 · Auto-compact at 95 · Retries enabled (10 min)"));
+    await waitFor(text => text.includes("Turns 24/100 · Auto-compact at 65 · Retries enabled (10 min)"));
     capture("main");
     pty.write("/cn-focus-childa\r");
-    await waitFor(text => text.includes("Turns 24/100 · Auto-compact at 95 · Retries enabled (5 min)"));
+    await waitFor(text => text.includes("Turns 24/100 · Auto-compact at 65 · Retries enabled (5 min)"));
     capture("child-a");
     await returnToMain();
     pty.write("/cn-focus-childb\r");
@@ -113,7 +113,7 @@ test("native ConPTY renders combined focused protections, compaction and lazy re
     capture("retry-only");
     await returnToMain();
     pty.write("/cn-focus-turnchild\r");
-    await waitFor(text => text.includes("Turns 24/100 · Auto-compact at 95") && !text.includes("Retries enabled"));
+    await waitFor(text => text.includes("Turns 24/100 · Auto-compact at 65") && !text.includes("Retries enabled"));
     capture("turn-only");
     await returnToMain();
     pty.write("/cn-focus-unknown\r");
@@ -137,11 +137,11 @@ test("native ConPTY renders combined focused protections, compaction and lazy re
       expect(screen()).not.toContain("Buffering");
     }
     pty.write("/cn-cancel\r");
-    await waitFor(text => text.includes("Turns 24/100 · Auto-compact at 95 · Retries enabled (5 min)"));
+    await waitFor(text => text.includes("Turns 24/100 · Auto-compact at 65 · Retries enabled (5 min)"));
     capture("cancelled");
     await returnToMain();
     pty.write("/cn-compact\r");
-    await waitFor(text => text.includes("Turns 95/100 · Compacting with Soft"));
+    await waitFor(text => text.includes("Turns 65/100 · Compacting with Soft"));
     capture("compacting");
     await returnToMain();
     pty.write("/cn-focus-childa\r");
@@ -152,11 +152,11 @@ test("native ConPTY renders combined focused protections, compaction and lazy re
     capture("pending-refresh");
     await returnToMain();
     pty.write("/cn-refresh\r");
-    await waitFor(text => /Turns \d+\/100 · Auto-compact at 95 · Retries enabled \(5 min\)/.test(text) && !text.includes("Context compacted") && !text.includes("Turns 24/100"));
+    await waitFor(text => /Turns \d+\/100 · Auto-compact at 65 · Retries enabled \(5 min\)/.test(text) && !text.includes("Context compacted") && !text.includes("Turns 24/100"));
     capture("refreshed");
     await returnToMain();
     pty.write("/cn-compact-fail\r");
-    await waitFor(text => text.includes("Turns 95/100 · Auto-compact at 95 · Retries enabled (5 min)"));
+    await waitFor(text => text.includes("Turns 65/100 · Auto-compact at 65 · Retries enabled (5 min)"));
     capture("compaction-failed");
     await returnToMain();
     pty.write("/cn-hidden\r");
